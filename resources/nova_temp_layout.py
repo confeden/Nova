@@ -76,7 +76,7 @@ ENTRIES = (
       "лог помощника VLESS: что ядро Xray сделало с соединением. Имя узла в строках есть, "
       "ключа пользователя нет — он только в profiles/.runtime", needle='"nova-xray.log"'),
     E("nova-xray-secondary.log", "log", "nova-xray.exe (резервный слот)", "человек/агент",
-      "то же для профиля VLESS, занявшего слот дополнительного VPN (порты 1379/1380). "
+      "то же для профиля VLESS, занявшего слот дополнительного VPN (порты 1379/1373). "
       "Отдельный файл, потому что два экземпляра пишут одновременно",
       needle='"nova-xray-secondary.log"'),
     E("wireproxy-secondary.log", "log", "wireproxy-awg.exe (резервный слот)", "человек/агент",
@@ -89,6 +89,10 @@ ENTRIES = (
     E("list_sync_state.json", "state", "nova_list_sync.py", "nova_list_sync.py",
       "метка времени последнего применённого манифеста списков из nova_updates; "
       "манифест старше неё (устаревшее зеркало) не применяется"),
+    E("route-verdicts.json", "cache", "nova.pyw", "nova.pyw",
+      "открывается ли сайт из main.txt/YouTube напрямую (через стратегию winws): проба TLS, два успеха "
+      "подряд = напрямую; по нему PAC пускает такие имена DIRECT. Живёт 2-6 ч, можно удалять",
+      needle='"route-verdicts.json"'),
     E("checker_state.json", "state", "nova.pyw", "nova.pyw",
       "докуда дошла проверка стратегий; переживает перезапуск"),
     E("strategy_scores.json", "state", "nova.pyw", "nova.pyw",
@@ -117,8 +121,14 @@ ENTRIES = (
       "выбор в окне «Профили»: авто, группа или один профиль. Явный выбор не подменяется"),
     E("profile-stats.json", "state", "nova_profiles.py", "nova.pyw",
       "удачи и неудачи по профилям: порядок попыток и строки окна «Профили». Без ключей"),
+    E("nova-list-strikes.json", "state", "nova_subscriptions.py", "nova_subscriptions.py",
+      "Nova list: подряд неудавшиеся настоящие подключения через узел и удалённые узлы (24 ч не "
+      "возвращаются из ленты). Только хэши узлов, без адресов и ключей"),
     E("warp-generated-state.json", "state", "nova_warp_generator.py", "nova_warp_generator.py",
       "когда выпущены свои профили WARP, чем кончился выпуск, RTT точек. Без ключей"),
+    E("profile-issue-ledger.json", "state", "nova_issue_policy.py", "nova_issue_policy.py",
+      "какой версией Nova выпущен личный набор WARP/Proton и сколько раз подряд замена не удалась. "
+      "Без неё набор считается «без отметки» и один раз обновляется. Без ключей"),
     E("vpn-last.json", "state", "nova_vpn_slots.py", "nova.pyw",
       "последнее подключение основного и дополнительного VPN: вид, имя профиля, страна, "
       "регион Opera или вход Tor. С него начинается «Авто» после перезапуска. Без ключей и адресов"),
@@ -134,8 +144,15 @@ ENTRIES = (
       "что уже проверено на прямом маршруте"),
     E("opera_endpoint_cache.json", "cache", "nova.pyw", "nova.pyw",
       "последняя удачная точка выхода Opera; ускоряет запуск"),
+    E("cf_api_state.json", "cache", "nova-go (warp, masque)", "nova-go (warp, masque)",
+      "какой прямой маршрут к API Cloudflare отвечал в прошлый раз и какие удалённые релей-прокси "
+      "недавно не отвечали (10 минут не опрашиваются). Без ключей; стереть безопасно", needle="cf_api_state"),
     E("tgrelay_cf_health.json", "cache", "tgrelay/", "tgrelay/",
       "здоровье доменов Worker'ов между запусками"),
+    E("gpu_overlay_*.rgba", "cache", "nova_gpu.py", "nova-engine.exe (gpu-serve)",
+      "слой панелей и волн подключения (RGBA, сырые байты) для GPU-фона: движок читает файл один раз, "
+      "Nova стирает его после следующего кадра и при остановке; оборванный запуск оставляет файлы, "
+      "их чистит следующий", needle="gpu_overlay_"),
     E("provider_public_ip.txt", "cache", "nova.pyw", "nova.pyw",
       "внешний адрес прямого маршрута, **маскированный** (I19)"),
     E("dns_warmup.txt", "report", "nova.pyw", "никто",
@@ -157,6 +174,9 @@ ENTRIES = (
     # проблеме (I19). Они живут в profiles/.runtime.
     E("masque-ready.json", "runtime", "nova-go.exe (masque socks)", "nova.pyw",
       "сигнал готовности MASQUE: транспорт, точка входа, SNI. Без ключей"),
+    E("dns-ai-route.json", "runtime", "nova.pyw", "NovaWFP/proxy, NovaDivert",
+      "системный DNS-AI, доступность слотов VPN и задержки проверенных DoH-запросов; "
+      "обновляется во время работы, не содержит адреса выхода или ключей"),
     E("vless-ready.json", "runtime", "nova-xray.exe", "nova.pyw",
       "сигнал готовности VLESS: pid помощника и версия Xray. Без ключей и без адреса узла"),
     E("vless-ready-secondary.json", "runtime", "nova-xray.exe (резервный слот)", "nova.pyw",
@@ -165,7 +185,7 @@ ENTRIES = (
       needle='"vless-ready-secondary.json"'),
     E("vpn-egress.json", "runtime", "nova.pyw (nova_vpn_slots.py)", "tcp_proxy.py, tgrelay/transport.py",
       "что сейчас основной и дополнительный VPN: вид, подпись, поднят ли, страна выхода основного "
-      "и порты дополнительного (Opera 1371, Tor 1375/1378 или свой профиль 1379/1380). По стране "
+      "и порты дополнительного (Opera 1371, Tor 1375/1378 или свой профиль 1379/1373). По стране "
       "решается, пускать ли список EU через основной. Без адресов"),
     E("tor/", "runtime", "nova_tor.py", "nova-tor.exe, nova-lyrebird.exe",
       "Tor: torrc, pt_state/, tor.log, tor.stdout.log, lyrebird.log, tor.pid, control_port, "

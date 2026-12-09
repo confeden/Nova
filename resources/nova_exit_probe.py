@@ -17,7 +17,7 @@ CONNECT), so it cannot leave the tunnel. Only the country (and Cloudflare's `col
 exit address is parsed to validate the answer and then dropped -- it is never returned, logged or
 written, because temp/ travels with problem reports (I19).
 
-Stdlib only, no Nova globals: tests run it against local fake proxies.
+No Nova globals: country probes use stdlib; optional HTTP/2 DoH uses hyper-h2.
 """
 
 import socket
@@ -224,23 +224,85 @@ def _read_http_response(sock, deadline):
     return data
 
 
-def fetch_via_proxy(proxy_kind, proxy_port, target_host, path, *, budget=8.0, proxy_host="127.0.0.1",
-                    target_port=443, use_tls=True, ssl_context=None):
-    """GET `path` on `target_host` through a local proxy; returns the body text. Raises ProbeError.
+def _http2_body(conn, host, path, deadline, method='GET', body=None):
+    import h2.config
+    import h2.connection
+    import h2.events
+    import h2.exceptions
 
-    `proxy_kind` is "socks5" or "http". `use_tls=False` exists for tests with a plain fake server.
+    client = h2.connection.H2Connection(config=h2.config.H2Configuration(header_encoding='utf-8'))
+    client.initiate_connection()
+    headers = [(':method', method), (':scheme', 'https'), (':authority', host), (':path', path),
+               ('accept', 'application/dns-message'), ('user-agent', _USER_AGENT)]
+    if body is None:
+        client.send_headers(1, headers, end_stream=True)
+    else:
+        headers += [('content-type', 'application/dns-message'), ('content-length', str(len(body)))]
+        client.send_headers(1, headers)
+        client.send_data(1, body, end_stream=True)
+    conn.settimeout(deadline.timeout())
+    conn.sendall(client.data_to_send())
+    reply = bytearray()
+    status = None
+    try:
+        while True:
+            conn.settimeout(deadline.timeout())
+            data = conn.recv(65536)
+            if not data:
+                raise ProbeError(f'{host}: incomplete HTTP/2 response')
+            for event in client.receive_data(data):
+                if isinstance(event, h2.events.ResponseReceived) and event.stream_id == 1:
+                    status = dict(event.headers).get(':status')
+                elif isinstance(event, h2.events.DataReceived):
+                    client.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    if event.stream_id == 1:
+                        reply.extend(event.data)
+                        if len(reply) > 65535:
+                            raise ProbeError(f'{host}: oversized DNS response')
+                elif isinstance(event, h2.events.StreamEnded) and event.stream_id == 1:
+                    if status != '200':
+                        raise ProbeError(f'{host}: HTTP {status}')
+                    return bytes(reply)
+                elif isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                    raise ProbeError(f'{host}: HTTP/2 stream terminated')
+            pending = client.data_to_send()
+            if pending:
+                conn.settimeout(deadline.timeout())
+                conn.sendall(pending)
+    except h2.exceptions.H2Error as error:
+        raise ProbeError(f'{host}: invalid HTTP/2 response ({type(error).__name__})') from None
+
+
+def fetch_via_proxy(proxy_kind, proxy_port, target_host, path, *, budget=8.0, proxy_host="127.0.0.1",
+                    target_port=443, use_tls=True, ssl_context=None, binary=False, http2=False,
+                    connect_host=None, method="GET", body=None):
+    """GET (or, over HTTP/2, POST of `body`) through a local proxy; return text or binary body. Raises ProbeError.
+
+    `connect_host` dials that address while TLS/SNI and the Host header keep `target_host`: the way a
+    DoH client that was given a server IP plus a template reaches a CDN edge. Direct only: the
+    proxy kinds always CONNECT by name.
+
+    `proxy_kind` is "socks5", "http" or "direct" (no proxy: `proxy_port` is ignored and the
+    target is dialled straight). `use_tls=False` exists for tests with a plain fake server.
     """
     deadline = _Deadline(budget)
     kind = str(proxy_kind or "").strip().lower()
-    if kind not in ("socks5", "http"):
+    if kind not in ("socks5", "http", "direct"):
         raise ProbeError(f"неизвестный вид прокси {kind!r}")
     raw = None
     conn = None
     try:
-        try:
-            raw = socket.create_connection((str(proxy_host), int(proxy_port)), timeout=min(2.0, deadline.timeout()))
-        except OSError as exc:
-            raise ProbeError(f"локальный порт {int(proxy_port)} не принимает: {exc.__class__.__name__}") from None
+        if kind == "direct":
+            try:
+                raw = socket.create_connection((str(connect_host or target_host), int(target_port)),
+                                               timeout=min(2.0, deadline.timeout()))
+            except OSError as exc:
+                raise ProbeError(f"напрямую до {target_host}: {exc.__class__.__name__}") from None
+        else:
+            try:
+                raw = socket.create_connection((str(proxy_host), int(proxy_port)), timeout=min(2.0, deadline.timeout()))
+            except OSError as exc:
+                raise ProbeError(f"локальный порт {int(proxy_port)} не принимает: {exc.__class__.__name__}") from None
         try:
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -248,18 +310,28 @@ def fetch_via_proxy(proxy_kind, proxy_port, target_host, path, *, budget=8.0, pr
         try:
             if kind == "socks5":
                 _socks5_connect(raw, target_host, target_port, deadline)
-            else:
+            elif kind == "http":
                 _http_connect(raw, target_host, target_port, deadline)
         except (OSError, socket.timeout) as exc:
             raise ProbeError(f"туннель до {target_host}: {exc.__class__.__name__}") from None
         conn = raw
         if use_tls:
             context = ssl_context or ssl.create_default_context()
+            if http2:
+                context.set_alpn_protocols(['h2'])
             try:
                 raw.settimeout(deadline.timeout())
                 conn = context.wrap_socket(raw, server_hostname=str(target_host))
             except (OSError, ssl.SSLError) as exc:
                 raise ProbeError(f"TLS до {target_host}: {exc.__class__.__name__}") from None
+        if http2:
+            if use_tls and conn.selected_alpn_protocol() != 'h2':
+                raise ProbeError(f'{target_host}: HTTP/2 was not negotiated')
+            try:
+                reply = _http2_body(conn, target_host, path, deadline, method, body)
+                return reply if binary else reply.decode('utf-8', 'replace')
+            except OSError as error:
+                raise ProbeError(f'{target_host}: HTTP/2 {type(error).__name__}') from None
         request = (
             f"GET {path} HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: {_USER_AGENT}\r\n"
             "Accept: */*\r\nConnection: close\r\n\r\n"
@@ -286,7 +358,7 @@ def fetch_via_proxy(proxy_kind, proxy_port, target_host, path, *, budget=8.0, pr
         raise ProbeError(f"{target_host}: HTTP {code}")
     if b"transfer-encoding: chunked" in head.lower():
         body = _dechunk(body)
-    return body.decode("utf-8", "replace")
+    return body if binary else body.decode("utf-8", "replace")
 
 
 def probe_exit_country(proxy_kind, proxy_port, *, budget=12.0, proxy_host="127.0.0.1", sources=SOURCES,

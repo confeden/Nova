@@ -16,6 +16,12 @@
 # ------------------------------------------------------------
 import subprocess, sys, importlib, logging, os
 
+if "--dev-log" in sys.argv:
+    _dev_log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp")
+    os.makedirs(_dev_log_dir, exist_ok=True)
+    _dev_boot_stream = open(os.path.join(_dev_log_dir, "nova_dev_boot.log"), "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = _dev_boot_stream
+
 # В оконной сборке (.pyw, PyInstaller --noconsole) sys.stderr равен None, а
 # StreamHandler подставляет его и ЗАПОМИНАЕТ в self.stream НА МОМЕНТ СОЗДАНИЯ
 # (`if stream is None: stream = sys.stderr` в CPython). Дальше каждая запись
@@ -84,6 +90,7 @@ _REQUIRED = [
     ("PIL", "Pillow"),
     ("pystray", "pystray"),
     ("cryptography", "cryptography"),
+    ("h2", "h2>=4.4.1,<5"),
 ]
 
 _pip_upgraded = False
@@ -161,6 +168,7 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 import locale
+import copy
 import threading
 import time
 import unicodedata
@@ -296,7 +304,7 @@ if getattr(sys, 'frozen', False):
 from nova_platform import is_windows_admin
 from nova_foreign_services import (NOVA_WARP_DISPLAY_NAME, NOVA_WARP_SERVICE, delete_windivert_if_nova,
                                    kill_images_in_dir, official_warp_service_running, official_warp_svc_path,
-                                   release_legacy_warp_service)
+                                   release_legacy_warp_service, service_points_into, windivert_repair_allowed)
 from nova_routing_profiles import AI_APP_DOMAINS, SPOTIFY_DOMAINS, VPN_ROUTE_MODES, drop_family_names, get_default_app_routing_profiles, match_app_by_process_path
 from nova_privacy import mask_provider_ip, redact_user_path, redact_user_paths_in_text
 from nova_route_flap import hold_route, FlapPenalty, OPERA_HOLD, WARP_HOLD, WARP_PENALTY_SETTINGS
@@ -318,9 +326,17 @@ import nova_vpn_slots
 import nova_exit_probe
 import nova_latency
 import nova_issuance
+import nova_issue_policy
 import nova_wg_probe
 import nova_vless
+import nova_proxy
+import nova_profile_probe
 import nova_subscriptions
+import nova_list_pages
+import nova_port_holder
+import nova_route_verdicts
+import nova_unlisted_route
+import nova_direct_probe
 import nova_list_sync
 import nova_ai_region
 import nova_dns_probe
@@ -328,6 +344,8 @@ import nova_ping
 import nova_boot_timeline as boot_timeline
 import nova_win_routes
 import nova_dns_ai
+import nova_shutdown
+from PIL import ImageTk
 from nova_routing_backends import (
     build_app_transport_decisions,
     get_selected_routing_backend_info,
@@ -395,7 +413,8 @@ def apply_path_safeguard():
 apply_path_safeguard()
 
 
-SESSION_CONSOLE_LOG_PATH = get_default_session_console_log_path()
+SESSION_CONSOLE_LOG_PATH = (os.path.join(_dev_log_dir, "nova_console.log")
+                            if "--dev-log" in sys.argv else get_default_session_console_log_path())
 SESSION_CONSOLE_LOG = SessionConsoleLogWriter(SESSION_CONSOLE_LOG_PATH)
 
 
@@ -456,7 +475,7 @@ def install_requirements_visually():
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
             root.geometry(f"{w}x{h}+{int((sw-w)/2)}+{int((sh-h)/2)}")
             lbl = tk.Label(root, text="Настройка окружения...\nУстановка зависимостей, подождите.", 
-                           fg="white", bg="#2b2b2b", font=("Arial", 10))
+                           fg="white", bg="#2b2b2b", font=("Segoe UI Semibold", 10))
             lbl.pack(expand=True)
             root.update()
         except:
@@ -532,198 +551,16 @@ def safe_trace(msg):
 safe_trace("=== NOVA SCRIPT STARTED ===")
 
 def restart_nova():
-    """Перезапускает Nova надежно (без зависания на долгой остановке)."""
-    def _restart_timeout(name, default):
-        try:
-            return max(0.0, float(os.environ.get(name, str(default)) or default))
-        except:
-            return float(default)
-
-    def do_restart():
-        try:
-            if getattr(restart_nova, "_in_progress", False):
-                return
-            restart_nova._in_progress = True
-
-            # 0. Сохраняем геометрию окна ДО остановки (on_closing не вызывается при restart)
-            # Заодно запоминаем, было ли окно лога открыто: перезапуск не должен
-            # его показывать, если пользователь его закрыл.
-            _log_was_open = False
-            try:
-                _root = globals().get('root')
-                _log_window = globals().get('log_window')
-                _save_ws = globals().get('save_window_state')
-                if _root and _save_ws:
-                    _state = {}
-                    try: _state['main_geometry'] = _root.geometry()
-                    except: pass
-                    try:
-                        import tkinter as _tk
-                        if _log_window and _tk.Toplevel.winfo_exists(_log_window):
-                            _state['log_size'] = _log_window.geometry()
-                            # withdraw() оставляет окно существующим, поэтому
-                            # winfo_exists недостаточно — спрашиваем состояние.
-                            _log_was_open = str(_log_window.state()) == "normal"
-                    except: pass
-                    if _state:
-                        _save_ws(**_state)
-            except: pass
-            restart_nova._log_was_open = bool(_log_was_open)
-
-            # 1. Остановка логики
-            save_visited_domains_func = globals().get('save_visited_domains')
-            if save_visited_domains_func:
-                try: save_visited_domains_func()
-                except: pass
-
-            log_func = globals().get('log_print', print)
-            log_func("[Restart] Остановка сервисов...")
-            
-            stop_func = globals().get('stop_nova_service')
-            if stop_func:
-                # Best-effort stop with timeout: never block full restart forever.
-                stop_done = threading.Event()
-                stop_error = {"err": None}
-                stop_wait = _restart_timeout("NOVA_RESTART_STOP_WAIT_SEC", 6.0)
-
-                def _stop_worker():
-                    try:
-                        # Full cleanup in worker to avoid relaunch races with stale processes.
-                        stop_func(silent=False, wait_for_cleanup=True)
-                    except Exception as e:
-                        stop_error["err"] = e
-                    finally:
-                        stop_done.set()
-
-                threading.Thread(target=_stop_worker, daemon=True).start()
-                if not stop_done.wait(timeout=stop_wait):
-                    log_func(f"[Restart] Таймаут остановки (>{stop_wait:g}с). Продолжаем перезапуск принудительно.")
-                elif stop_error["err"] is not None:
-                    log_func(f"[Restart] Ошибка остановки: {stop_error['err']}")
-
-                # WinDivert can briefly remain in SCM "marked for deletion" after
-                # winws/NovaDivert handles close. Starting a new Nova immediately
-                # turns that normal Windows delay into noisy repair logs.
-                try:
-                    query_wd_state = globals().get("_query_windivert_service_state")
-                    if callable(query_wd_state):
-                        wd_wait = _restart_timeout("NOVA_RESTART_WINDIVERT_WAIT_SEC", 2.0)
-                        wd_deadline = time.time() + wd_wait
-                        while time.time() < wd_deadline:
-                            wd_state = query_wd_state() or {}
-                            if not wd_state.get("pending_delete"):
-                                break
-                            time.sleep(0.25)
-                except:
-                    pass
-            
-            # 2. Освобождение мьютекса
-            try:
-                kernel32 = ctypes.windll.kernel32
-                app_mut = globals().get('app_mutex')
-                if app_mut:
-                    kernel32.CloseHandle(app_mut)
-                    globals()['app_mutex'] = None
-                    log_func("[Restart] Mutex освобожден")
-            except: pass
-            
-            time.sleep(0.3)
-            
-            # 3. Перезапуск процесса
-            log_func("[Restart] Запуск новой копии...")
-            
-            try:
-                base_dir = get_base_dir()
-            except:
-                base_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-
-            # --show-log передавался безусловно, поэтому любой перезапуск
-            # (в том числе автоматический, по смене стратегии) заново открывал
-            # окно лога, даже если пользователь его закрыл. Передаём флаг только
-            # когда окно действительно было открыто.
-            restart_args = ["--restart", "--force-instance"]
-            if getattr(restart_nova, "_log_was_open", False):
-                restart_args.insert(0, "--show-log")
-            # --debug has to survive a self-restart. Without this dev-run.cmd's
-            # flag was dropped by the first automatic restart — and Nova restarts
-            # itself on a strategy change, so in practice the process a developer
-            # ends up looking at almost never had it. IS_DEBUG_MODE went False
-            # there, every debug-gated line stopped being printed, and the result
-            # reads exactly like a logging bug: the console log simply lacks lines
-            # the code plainly writes. Only the CLI form is carried; when debug
-            # came from the marker file the new process finds that file itself.
-            if _has_debug_cli_flag():
-                restart_args.append("--debug")
-            
-            # Formulate the definitive launch command
-            is_nuitka = "__compiled__" in dir() or globals().get("__compiled__") is not None
-            is_frozen = getattr(sys, 'frozen', False)
-            is_exe = sys.argv[0].lower().endswith(".exe")
-            
-            if is_nuitka or is_frozen or is_exe:
-                # Compiled EXE mode (Nuitka or PyInstaller)
-                # IMPORTANT: sys.executable in Nuitka onefile points to temp/nuitka_runtime/python.exe
-                # which is NOT the real Nova.exe. Use sys.argv[0] instead.
-                exe_path = os.path.abspath(sys.argv[0])
-                cmd = [exe_path] + restart_args
-            else:
-                # Script mode (.py / .pyw)
-                exe_path = os.path.abspath(sys.executable)
-                script_path = os.path.abspath(sys.argv[0])
-                cmd = [exe_path, script_path] + restart_args
-
-            if IS_DEBUG_MODE: log_func(f"[Restart] Command: {cmd}")
-
-            try:
-                # Nuclear detachment on Windows
-                # We do NOT use stdout/stderr pipes here to avoid blocking
-                # We do NOT use CREATE_NO_WINDOW for the GUI app
-                subprocess.Popen(
-                    cmd,
-                    cwd=base_dir,
-                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-                    close_fds=True,
-                    start_new_session=True
-                )
-                launched = True
-            except Exception as e:
-                log_func(f"[Restart] Popen failed: {e}")
-                # Last ditch fallback: OS shell 'start'
-                try:
-                    cmd_line = subprocess.list2cmdline(cmd)
-                    os.system(f'start "" {cmd_line}')
-                    launched = True
-                except: pass
-
-            if not launched:
-                raise RuntimeError("Не удалось запустить новую копию")
-            
-            time.sleep(1.0) # Give Windows a second to register the new process group
-            os._exit(0)
-        except Exception as e:
-            try:
-                log_func = globals().get('log_print', print)
-                log_func(f"[Restart] Ошибка перезапуска: {e}")
-            except:
-                print(f"Restart failed: {e}")
-            # Сервисы уже остановлены, а новой копии нет: без этого надпись
-            # «ПЕРЕЗАПУСК» оставалась бы навсегда при кнопке «ПОДКЛЮЧИТЬ».
-            try:
-                _root = globals().get('root')
-                _status = globals().get('status_label')
-                if _root and _status:
-                    _fail = globals().get('COLOR_TEXT_FAIL', "#FF4444")
-                    _root.after(0, lambda: _status.config(text="ОСТАНОВЛЕНО", fg=_fail))
-            except:
-                pass
-        finally:
-            try:
-                restart_nova._in_progress = False
-            except:
-                pass
-
-    import threading, time
-    threading.Thread(target=do_restart, daemon=True).start()
+    """Use the same bounded native teardown as exit; capture Tk state on its owner thread."""
+    app_root = globals().get('root')
+    close = globals().get('on_closing')
+    if app_root is None or not callable(close):
+        globals().get('log_print', print)("[Restart] Интерфейс ещё не готов к перезапуску.")
+        return
+    if threading.current_thread() is threading.main_thread():
+        close(restart=True)
+    else:
+        app_root.after(0, lambda: close(restart=True))
 
 # === FIX: Force Hide Console (Safeguard) ===
 # Проверяем, запущено ли как скомпилированный EXE
@@ -787,6 +624,9 @@ try:
     # The «Профили» window imports tkinter itself, so it sits inside the same guard:
     # a broken Tk runtime keeps the readable boot error instead of a bare traceback.
     import nova_profiles_ui
+    import nova_appearance
+    import nova_desktop_ui
+    import nova_stall_monitor
 except ImportError as e:
     ctypes.windll.user32.MessageBoxW(0, f"Critical Error: Failed to load Tkinter.\n\n{e}", "Nova Boot Error", 0x10)
     sys.exit(1)
@@ -805,7 +645,7 @@ try:
     _splash_root.geometry(f"{_w}x{_h}+{(_sw-_w)//2}+{(_sh-_h)//2}")
     _splash_label = tk.Label(
         _splash_root, text="Nova \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430\u2026",
-        fg="#e0e0e0", bg="#1a1a2e", font=("Segoe UI", 13)
+        fg="#e0e0e0", bg="#1a1a2e", font=("Segoe UI Semibold", 13)
     )
     _splash_label.pack(expand=True)
     _splash_root.update()
@@ -955,12 +795,11 @@ try:
     def apply_window_icon(window):
         try:
             from PIL import ImageTk
-            pil_image = _load_embedded_pil_image("icon")
+            pil_image = nova_desktop_ui.app_icon(
+                64, globals().get("SETTINGS_THEME", {}).get("accent", "#50C878"))
             if pil_image is not None:
                 tk_image = ImageTk.PhotoImage(pil_image, master=window)
-                refs = getattr(window, "_nova_icon_refs", [])
-                refs.append(tk_image)
-                window._nova_icon_refs = refs
+                window._nova_icon_refs = [tk_image]
                 window.iconphoto(True, tk_image)
                 return True
         except Exception:
@@ -1088,6 +927,13 @@ try:
                 os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.txt")))
     
     IS_DEBUG_MODE = _check_debug_mode()
+    # A Tk call gives the GIL up and takes it back; with the default 5 ms interval every call made
+    # while a worker thread computes can wait a full slice, so a callback of 50 Tcl calls stretched to
+    # ~250 ms and the connecting rings stuttered while the connect threads ran (2026-11-12).
+    try:
+        sys.setswitchinterval(0.001)
+    except Exception:
+        pass
     IS_DEBUG_CLI = _has_debug_cli_flag()
     
     # FIX: Force Evolution Mode (Skip standard checks)
@@ -1519,10 +1365,42 @@ try:
     hotswap_pause_event = threading.Event() # Пауза checker/evolution на время hot-restart ядра
     last_strategy_check_time = 0.0  # Время последней проверки стратегий (для изоляции DNS-проверок)
     is_service_active = False # Флаг активности сервиса (STOP/START)
-    # Автоподключение выключено настройкой: Nova открыта, но транспорт ждёт
-    # кнопки ПОДКЛЮЧИТЬ. Отдельный флаг, а не is_service_active: индикатор
-    # обязан отличать «ещё подключаемся» от «сознательно не подключались».
-    awaiting_manual_connect = False
+    # Автоподключение выключено настройкой: VPN всё равно поднимается при запуске
+    # (это долго), а шаги, которые направляют трафик в него (системный PAC, NRPT,
+    # редирект WinDivert), ждут кнопки ПОДКЛЮЧИТЬ (это быстро). Пока флаг поднят,
+    # каждый такой шаг не выполняется, а записывается в _routing_skipped, и
+    # engage_routing() доделывает ровно то, что было пропущено. Проверка флага и
+    # запись пропуска идут под одним замком, поэтому шаг либо выполнится сам, либо
+    # будет доделан кнопкой - третьего не бывает.
+    routing_held = False
+    _routing_skipped = set()
+    _routing_gate_lock = threading.Lock()
+
+    def hold_routing():
+        global routing_held
+        with _routing_gate_lock:
+            routing_held = True
+            _routing_skipped.clear()
+
+    def release_routing_hold():
+        """Снять удержание; вернуть шаги, которые за это время были пропущены."""
+        global routing_held
+        with _routing_gate_lock:
+            routing_held = False
+            skipped = set(_routing_skipped)
+            _routing_skipped.clear()
+        return skipped
+
+    def routing_step_allowed(step):
+        """False, пока маршрутизация удержана; шаг запоминается для engage_routing()."""
+        with _routing_gate_lock:
+            if routing_held:
+                _routing_skipped.add(step)
+                return False
+        return True
+
+    def _connect_button_text():
+        return "ПОДКЛЮЧИТЬ" if routing_held else "ОТКЛЮЧИТЬ"
     # Момент последнего полного старта (start_nova_service без restart_mode); стоп обнуляет.
     # is_service_active встаёт в True лишь через несколько секунд старта, и без этой отметки
     # request_nova_start не отличил бы «ещё запускаемся» от «остановлено».
@@ -1825,6 +1703,7 @@ try:
             self.wireproxy_awg_path = os.path.join(self.bin_dir, "wireproxy-awg.exe")
             self.nova_go_path = os.path.join(self.bin_dir, "nova-go.exe")
             self.nova_xray_path = os.path.join(self.bin_dir, "nova-xray.exe")
+            self.nova_proxy_path = os.path.join(self.bin_dir, "nova-proxy.exe")
             self.temp_dir = os.path.join(get_base_dir(), "temp")
             self.warp_connect_profile_path = os.path.join(self.temp_dir, "warp-connect-profile.json")
             self.warp_bootstrap_profiles_path = os.path.join(get_base_dir(), "strat", WARP_STRATEGIES_FILENAME)
@@ -1864,6 +1743,8 @@ try:
             self.vless_log_path = os.path.join(self.temp_dir, "nova-xray.log")
             # Full profile id ("AWG Cloudflare/WARPv1_11") of the backend that carries traffic.
             self.active_profile_id = ""
+            self.active_profile_identity = ""
+            self.active_profile_protocol = ""
             self.last_plan_reason = ""
             self._selection_restart_lock = threading.Lock()
             self._selection_restart_pending = False
@@ -2059,10 +1940,12 @@ try:
             the honest question — and anything else falls back to 443, which covers Proton and
             MASQUE and says nothing about a UDP-only WARP endpoint (which ICMP answers instead).
             """
+            if nova_proxy.uses_udp_transport(record):
+                return None
             host, port = self._split_endpoint_host_port(record.get("endpoint"))
             if not host:
                 return None
-            if record.get("kind") == nova_profiles.KIND_VLESS and port:
+            if record.get("kind") in (nova_profiles.KIND_VLESS, nova_profiles.KIND_PROXY) and port:
                 return (host, (port,))
             return (host, (443,))
 
@@ -2082,6 +1965,8 @@ try:
             if mode != nova_profiles.MODE_GROUP or group not in (nova_profiles.GROUP_VLESS,
                                                                  nova_profiles.GROUP_CUSTOM):
                 return plan
+            if effective.get("subscription") == nova_profiles.NOVA_LIST_SUBSCRIPTION:
+                return self._order_nova_list_by_scan(plan, generation)
             attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
             others = [a for a in plan if not isinstance(a.get("profile"), dict)]
             if len(attempts) < 2:
@@ -2188,6 +2073,101 @@ try:
                 self.log_func(f"[Profiles] «{group}» (Auto): начинаем с "
                               f"{first.get('name') or first.get('id')} — {why}.")
             return order
+
+        def _nova_list_scan_now(self, generation, budget_sec=None):
+            """Forced Nova list scan for this connect; the verdicts by profile id ({} when it could not run)."""
+            budget = nova_profiles.AUTO_MODE_BUDGET_SEC if budget_sec is None else max(1.0, float(budget_sec))
+            result = run_nova_list_scan_for_connect(
+                force_first=True, budget_sec=budget,
+                should_abort=lambda: self._selection_generation != generation,
+                log=self.log_func)
+            return dict(result.results) if result is not None else {}
+
+        def _order_nova_list_by_scan(self, plan, generation):
+            """The «Nova» choice: scan, then walk alive by ping, unmeasured in list order, dead last.
+
+            An explicit choice is never widened: every node of the list stays in the plan, only its
+            order changes. A scan that could not run leaves the plan as it was.
+            """
+            attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
+            others = [a for a in plan if not isinstance(a.get("profile"), dict)]
+            results = self._nova_list_scan_now(generation)
+            if not results or self._selection_generation != generation:
+                return plan
+            by_id = {str(a["profile"].get("id") or ""): a for a in attempts}
+            order = nova_list_pages.sort_by_ping(self._nova_page_order(list(by_id)), results)
+            return [by_id[pid] for pid in order] + others
+
+        @staticmethod
+        def _nova_page_order(ids):
+            """`ids` in the Nova list's page order (the unmeasured keep it); ids outside the list follow it."""
+            try:
+                wanted = set(ids)
+                listed = [pid for pid in nova_subscriptions.page_ordered_ids(get_base_dir()) if pid in wanted]
+            except Exception:
+                return list(ids)
+            seen = set(listed)
+            return listed + [pid for pid in ids if pid not in seen]
+
+        # «Next profile» and the recovery walk on a Nova list node: re-measure the head if the stored
+        # verdicts are stale, then take the next-lowest ping after the current node (wrapping).
+        NOVA_NEXT_SCAN_BUDGET_SEC = 60.0
+
+        def _nova_cycle_after(self, current_id, generation, effective=None):
+            """The Nova list nodes after `current_id` in the ping-ordered cycle, as attempts; None = not a Nova walk.
+
+            With `effective` (the recovery) only an explicit Nova choice qualifies; without it (the «>» button)
+            any current Nova list node does. The same `sort_by_ping` as the walk's «Nova» ordering.
+            """
+            try:
+                base = get_base_dir()
+                records = {r["id"]: r for r in nova_profiles.list_profiles(base)
+                           if r.get("valid") and r.get("subscription") == nova_profiles.NOVA_LIST_SUBSCRIPTION}
+            except Exception:
+                return None
+            if current_id not in records:
+                return None
+            if (effective is not None and effective.get("subscription") != nova_profiles.NOVA_LIST_SUBSCRIPTION
+                    and str(effective.get("mode") or "") != nova_profiles.MODE_PROFILE):
+                return None
+            ids = self._nova_page_order(list(records))
+            with contextlib.suppress(Exception):
+                run_nova_list_scan_for_connect(
+                    force_first=False, budget_sec=self.NOVA_NEXT_SCAN_BUDGET_SEC,
+                    should_abort=lambda: self._selection_generation != generation, log=self.log_func)
+            try:
+                stats = nova_profiles.load_stats(get_base_dir())
+                results = nova_profiles.https_verdicts(stats, ids)
+                if not results:  # the scan could not run: the last known figures beat the file order
+                    results = nova_profiles.https_verdicts(stats, ids, max_age=10 ** 9)
+            except Exception:
+                results = {}
+            order = nova_list_pages.next_in_ping_cycle(ids, results, current_id)
+            return [{"backend": nova_profiles._attempt(records[pid])["backend"],
+                     "profile": self._adapt_profile_record(records[pid])} for pid in order]
+
+        def _nova_list_attempts(self, generation, budget_sec, skip_ids=()):
+            """«Авто» reached Nova: scan (forced), then the alive nodes fastest first as attempts."""
+            results = self._nova_list_scan_now(generation, budget_sec)
+            if self._selection_generation != generation:
+                return []
+            alive = [pid for pid in nova_list_pages.sort_by_ping(list(results), results)
+                     if results.get(pid) is not None and pid not in skip_ids]
+            if not alive:
+                return []
+            try:
+                records = {r["id"]: r for r in nova_profiles.list_profiles(get_base_dir())
+                           if r.get("valid") and r.get("subscription") == nova_profiles.NOVA_LIST_SUBSCRIPTION}
+            except Exception:
+                return []
+            attempts = []
+            for pid in alive:
+                record = records.get(pid)
+                if record is None:
+                    continue
+                attempts.append({"backend": nova_profiles._attempt(record)["backend"],
+                                 "profile": self._adapt_profile_record(record)})
+            return attempts
 
         def _sweep_imported_group_after_connect(self, effective, generation):
             """Measure the rest of the group once its tunnel is up, so every row has a number.
@@ -2514,10 +2494,10 @@ try:
             the primary, and nothing else frees it: it has no orphan sweep of its own, only its
             --parent-pid watchdog, which polls every 2 s and does nothing at all if the parent pid
             was reused. The protected set covers the reserve slot's helper as well as the checks'
-            (`_note_awg_check_pid`), so a secondary-slot tunnel on 1379/1380 is never reaped here.
+            (`_note_awg_check_pid`), so a secondary-slot tunnel on 1379/1373 is never reaped here.
             """
             listing = ""
-            for image in ("wireproxy-awg.exe", "nova-xray.exe"):
+            for image in ("wireproxy-awg.exe", "nova-xray.exe", "nova-proxy.exe"):
                 try:
                     listing += subprocess.run(
                         ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
@@ -2666,6 +2646,8 @@ try:
                 self.masque_active_profile_name = ""
                 self.vless_active_profile_name = ""
                 self.active_profile_id = ""
+                self.active_profile_identity = ""
+                self.active_profile_protocol = ""
                 self.awg_runtime_config_path = ""
                 # The rendered Xray configuration carries the node's user id, so it is deleted with
                 # the tunnel rather than left in profiles/.runtime until the next start of the same
@@ -2746,11 +2728,11 @@ try:
                 # умер» on a working MASQUE tunnel.
                 budget = max(budget, self.MASQUE_PROBE_BUDGET_SEC)
             elif getattr(self, "active_backend", "") == "vless":
-                # Xray dials the node on every new SOCKS flow -- a TLS/REALITY handshake to a
-                # stranger's server abroad, not the local hop wireproxy has already built. The start
-                # path grants 12 s for the same reason; a 4 s watchdog probe on the same tunnel
-                # would read a slow-but-alive node as «трафик умер».
+                # Imported servers can carry HTTPS while rejecting Cloudflare or literal-IP HTTP.
+                # Use the startup probe here too, including the final check before recovery, so
+                # Cloudflare reachability cannot tear down an otherwise working profile.
                 budget = max(budget, self.VLESS_PROBE_BUDGET_SEC)
+                return bool(nova_profile_probe.probe_port(use_port, budget=budget)["ok"])
 
             try:
                 if _env_bool_global("NOVA_WARP_PROBE_LEGACY_CURL", False):
@@ -2947,7 +2929,6 @@ try:
                 cmd = [
                     self.wireproxy_awg_path,
                     "-c", cfg_path,
-                    "-i", "127.0.0.1:1396",
                 ]
                 try:
                     cmd_dump_path = os.path.join(get_base_dir(), "temp", "awg_last_command.txt")
@@ -3035,15 +3016,47 @@ try:
             return os.path.exists(self.wireproxy_awg_path)
 
         def _run_profile_attempt(self, attempt, abort_generation=None, explicit=True):
+            """One plan attempt of the primary, never on a profile the secondary slot holds or is starting.
+
+            Two slots on one node would run two sessions of one identity (a WireGuard key breaks one of
+            them, G71/G73) and two copies of one public node. The primary has the say: a node the
+            reserve is on is skipped in a walk, and a node the owner pinned takes it from the reserve,
+            which then walks on to another one.
+            """
+            profile = attempt.get("profile") if isinstance(attempt, dict) else None
+            identity = str(profile.get("identity") or "") if isinstance(profile, dict) else ""
+            if identity and _identity_held_by_other_slot(identity, "primary"):
+                pinned = False
+                with contextlib.suppress(Exception):
+                    pinned = (nova_profiles.load_selection(get_base_dir()).get("mode")
+                              == nova_profiles.MODE_PROFILE)
+                if pinned and _yield_secondary_identity(identity):
+                    self.log_func(f"[Profiles] Профиль {profile.get('id') or ''} выбран для основного VPN — "
+                                  "дополнительный VPN переходит на другой.")
+                else:
+                    self.log_func(f"[Profiles] Профиль {profile.get('id') or ''} пропущен: "
+                                  "его уже использует дополнительный VPN.")
+                    return False
+            if not _slot_claim_start(identity, "primary"):
+                return False
+            try:
+                return self._run_profile_attempt_inner(attempt, abort_generation=abort_generation, explicit=explicit)
+            finally:
+                _slot_claim_end(identity, "primary")
+
+        def _run_profile_attempt_inner(self, attempt, abort_generation=None, explicit=True):
             """Start one plan attempt (awg or masque) and record its outcome; True when traffic flows."""
             profile = attempt.get("profile") if isinstance(attempt, dict) else None
             if not isinstance(profile, dict):
                 return False
             backend = attempt.get("backend")
-            if not self._profile_backend_binary_present(backend):
+            available = (os.path.isfile((self.nova_proxy_path if (profile.get("engine") == "mihomo" or profile.get("kind") == nova_profiles.KIND_PROXY and profile.get("engine") != "xray") else self.nova_xray_path))
+                         if backend == nova_profiles.BACKEND_VLESS else self._profile_backend_binary_present(backend))
+            if not available:
                 return False
             profile_id = str(profile.get("id") or profile.get("name") or "").strip()
             started = time.monotonic()
+            self._attempt_started_helper = False
             if backend == nova_profiles.BACKEND_MASQUE:
                 ok = bool(self._start_masque_backend(profile, abort_generation=abort_generation, explicit=explicit))
             elif backend == nova_profiles.BACKEND_VLESS:
@@ -3053,6 +3066,8 @@ try:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             if ok:
                 self.active_profile_id = profile_id
+                self.active_profile_identity = str(profile.get("identity") or "")
+                self.active_profile_protocol = nova_proxy.protocol_of(profile)
             interrupted = is_closing or (
                 abort_generation is not None and self._selection_generation != abort_generation
             )
@@ -3062,6 +3077,14 @@ try:
             base = get_base_dir()
             with contextlib.suppress(Exception):
                 nova_profiles.record_outcome(base, profile_id, ok, elapsed_ms if ok else None)
+            if (profile.get("subscription") == nova_profiles.NOVA_LIST_SUBSCRIPTION and profile.get("fingerprint")
+                    and (ok or self._attempt_started_helper)):
+                # Owner 2026-11-14: a Nova list node leaves the app only after real failed connections
+                # in a row (never for a ping), so each started attempt counts: success clears, failure adds.
+                with contextlib.suppress(Exception):
+                    nova_subscriptions.record_connect_result(base, profile.get("fingerprint"), ok)
+                    if not ok:
+                        nova_subscriptions.prune_dead_nodes(base, log=self.log_func)
             if (profile.get("group") == nova_profiles.GROUP_CLOUDFLARE
                     and profile.get("origin") == nova_profiles.ORIGIN_GENERATED):
                 with contextlib.suppress(Exception):
@@ -3092,7 +3115,9 @@ try:
                 return False
             if self._refreshed_generation == generation:
                 return False
-            if group not in (nova_profiles.GROUP_PROTON, nova_profiles.GROUP_VLESS):
+            # Proton is no longer here (owner 2026-11-12, Android D40): its set is issued once and
+            # replaced only by «Перевыпустить», never because a connect failed.
+            if group not in (nova_profiles.GROUP_VLESS,):
                 return False
             jobs = get_profile_jobs()
             if jobs is None:
@@ -3223,13 +3248,54 @@ try:
             vless_idx = 0
             missing_logged = set()
             tried_ids = set(skip_ids)
-            for attempt in plan:
+            # «Авто» (owner 2026-11-14): CF AWG > MASQUE > Proton > Custom, at most
+            # AUTO_MODE_BUDGET_SEC per mode, checked between attempts (one running start is not
+            # cut). A mode with nothing to try is named in the log, never skipped in silence.
+            mode_started = {}
+            mode_over_logged = set()
+            if not explicit:
+                for missing in nova_profiles.auto_modes_missing(plan):
+                    self.log_func(f"[Profiles] Авто: режим «{nova_profiles.AUTO_MODE_LABELS[missing]}» "
+                                  "пропущен — профилей нет.")
+            queue = list(plan)
+            position = 0
+            walk_started = time.monotonic()
+            while position < len(queue):
+                attempt = queue[position]
+                position += 1
                 if _interrupted():
                     return _interrupted_outcome()
+                if explicit and time.monotonic() - walk_started >= nova_profiles.AUTO_MODE_BUDGET_SEC:
+                    # D69: an explicit group is walked for at most the same budget as an «Авто» mode (one
+                    # running start is not cut), and never replaced by another mode.
+                    self.log_func(f"[Profiles] «{target}»: перебор занял {int(nova_profiles.AUTO_MODE_BUDGET_SEC)} с — "
+                                  "дальше не идём. Выбор сделан явно — другие режимы не пробуем.")
+                    return "explicit-failed"
                 backend = attempt.get("backend")
                 if backend == nova_profiles.BACKEND_WARP_CLI:
                     # Only auto plans end with this sentinel.
                     return "fallback"
+                auto_mode = "" if explicit else nova_profiles.auto_mode_of(attempt)
+                if auto_mode:
+                    started_mode = mode_started.setdefault(auto_mode, time.monotonic())
+                    if time.monotonic() - started_mode >= nova_profiles.AUTO_MODE_BUDGET_SEC:
+                        if auto_mode not in mode_over_logged:
+                            mode_over_logged.add(auto_mode)
+                            self.log_func(f"[Profiles] Авто: режим «{nova_profiles.AUTO_MODE_LABELS[auto_mode]}» "
+                                          f"занял {int(nova_profiles.AUTO_MODE_BUDGET_SEC)} с — переходим к следующему.")
+                        continue
+                if backend == nova_profiles.BACKEND_NOVA_LIST:
+                    remaining = nova_profiles.AUTO_MODE_BUDGET_SEC - (time.monotonic() - mode_started.get("nova", time.monotonic()))
+                    found = self._nova_list_attempts(generation, max(1.0, remaining), skip_ids=tried_ids)
+                    if _interrupted():
+                        return _interrupted_outcome()
+                    if not found:
+                        self.log_func("[Profiles] Авто: режим «Nova» пропущен — живых узлов Nova list не найдено.")
+                        continue
+                    self.log_func(f"[Profiles] Авто: Nova list — живых узлов {len(found)}, начинаем с самого быстрого.")
+                    queue[position:position] = found
+                    vless_total += len(found)
+                    continue
                 profile = attempt.get("profile")
                 if not isinstance(profile, dict):
                     continue
@@ -3250,13 +3316,13 @@ try:
                         return "connected"
                 elif backend == nova_profiles.BACKEND_VLESS:
                     vless_idx += 1
-                    if not self._profile_backend_binary_present(backend):
+                    if not os.path.isfile((self.nova_proxy_path if (profile.get("engine") == "mihomo" or profile.get("kind") == nova_profiles.KIND_PROXY and profile.get("engine") != "xray") else self.nova_xray_path)):
                         if backend not in missing_logged:
                             missing_logged.add(backend)
-                            self.log_func("[RU] [Diag] VLESS пропущен: nova-xray.exe не найден.")
+                            self.log_func("[RU] [Diag] Профиль пропущен: ядро не найдено.")
                         continue
                     if vless_total > 1:
-                        self.log_func(f"[Profiles] VLESS профиль {vless_idx}/{vless_total}: {profile_name}.")
+                        self.log_func(f"[Profiles] Прокси-профиль {vless_idx}/{vless_total}: {profile_name}.")
                     else:
                         self.log_func(f"[Profiles] VLESS профиль: {profile_name}.")
                     if self._run_profile_attempt(attempt, abort_generation=generation, explicit=explicit):
@@ -3336,7 +3402,27 @@ try:
             mode = str(effective.get("mode") or nova_profiles.MODE_AUTO)
             explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
             profile_attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
-            if mode == nova_profiles.MODE_PROFILE:
+            pinned_record = profile_attempts[0]["profile"] if profile_attempts else None
+            if (mode == nova_profiles.MODE_PROFILE and isinstance(pinned_record, dict)
+                    and pinned_record.get("origin") == nova_profiles.ORIGIN_SUBSCRIPTION
+                    and pinned_record.get("group")):
+                # A node of a subscription (the built-in Nova one included) is one of many: when its
+                # tunnel dies the walk goes on to the next node of the same group, never back to it.
+                try:
+                    base = get_base_dir()
+                    group_plan = nova_profiles.build_attempt_plan(
+                        nova_profiles.list_profiles(base),
+                        {"mode": nova_profiles.MODE_GROUP, "group": pinned_record["group"]},
+                        preferred_id=current_id, stats=nova_profiles.load_stats(base))
+                    group_attempts = [
+                        {"backend": a.get("backend"),
+                         "profile": self._adapt_profile_record(a["profile"])}
+                        for a in group_plan if isinstance(a.get("profile"), dict)]
+                except Exception:
+                    group_attempts = []
+                candidates = nova_profiles.build_recovery_plan(
+                    group_attempts or plan, current_id, budget=self.AWG_RECOVERY_PROFILE_BUDGET)
+            elif mode == nova_profiles.MODE_PROFILE:
                 # A pinned profile is retried as itself, never rotated away from.
                 candidates = profile_attempts[:1]
             else:
@@ -3347,9 +3433,14 @@ try:
                 candidates = nova_profiles.build_recovery_plan(
                     plan, current_id, budget=self.AWG_RECOVERY_PROFILE_BUDGET
                 )
+            nova_next = self._nova_cycle_after(current_id, generation, effective)
+            if nova_next is not None:
+                candidates = nova_next[:self.AWG_RECOVERY_PROFILE_BUDGET]
             tried = 0
+            recovery_started = time.monotonic()
             for attempt in candidates:
-                if is_closing or tried >= self.AWG_RECOVERY_PROFILE_BUDGET:
+                if (is_closing or tried >= self.AWG_RECOVERY_PROFILE_BUDGET
+                        or time.monotonic() - recovery_started >= nova_profiles.AUTO_MODE_BUDGET_SEC):
                     break
                 if self._selection_generation != generation:
                     # apply_selection_now took over; the new selection gets its own start.
@@ -3418,6 +3509,125 @@ try:
             )
             self.last_recovery_outcome = "failed"
             return False
+
+        def switch_to_next_profile(self, reason="кнопка «>» на главном окне"):
+            """Manual «next profile»: leave the running one for the next entry of the attempt plan.
+
+            The plan is the persisted selection's own (auto ladder, a group, or the pinned node's
+            group when it came from a subscription), so the button never leaves what the owner
+            chose. Returns the id of the profile that now carries traffic, or "".
+            """
+            if is_closing:
+                return ""
+            if getattr(self, "_is_starting_now", False) or getattr(self, "_is_recovering_now", False):
+                return ""
+            self._is_recovering_now = True
+            try:
+                plan, effective = self._get_attempt_plan()
+                mode = str(effective.get("mode") or nova_profiles.MODE_AUTO)
+                explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
+                current_id = str(
+                    getattr(self, "active_profile_id", "")
+                    or getattr(self, "awg_active_profile_name", "")
+                    or getattr(self, "masque_active_profile_name", "")
+                    or getattr(self, "vless_active_profile_name", "")
+                    or ""
+                ).strip()
+                attempts = [a for a in plan if isinstance(a.get("profile"), dict)
+                            and a.get("backend") != nova_profiles.BACKEND_WARP_CLI]
+                if mode == nova_profiles.MODE_PROFILE and attempts:
+                    pinned = attempts[0]["profile"]
+                    if pinned.get("origin") == nova_profiles.ORIGIN_SUBSCRIPTION and pinned.get("group"):
+                        base = get_base_dir()
+                        group_plan = nova_profiles.build_attempt_plan(
+                            nova_profiles.list_profiles(base),
+                            {"mode": nova_profiles.MODE_GROUP, "group": pinned["group"]},
+                            preferred_id=current_id, stats=nova_profiles.load_stats(base))
+                        attempts = [{"backend": a.get("backend"), "profile": self._adapt_profile_record(a["profile"])}
+                                    for a in group_plan if isinstance(a.get("profile"), dict)]
+                ids = [str(a["profile"].get("id") or "") for a in attempts]
+                nova_next = self._nova_cycle_after(current_id, self._selection_generation)
+                if nova_next is not None:
+                    ordered = nova_next
+                elif current_id in ids:
+                    ordered = attempts[ids.index(current_id) + 1:]
+                else:
+                    ordered = list(attempts)
+                old_selection = None
+                if not ordered and mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE):
+                    # The group is used up: go on to the first profile of the next group.
+                    base = get_base_dir()
+                    ring = (nova_profiles.GROUP_CLOUDFLARE, nova_profiles.GROUP_MASQUE,
+                            nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CUSTOM)
+                    here = str(effective.get("group") or (attempts[0]["profile"].get("group") if attempts else ""))
+                    here = nova_profiles.GROUP_CUSTOM if here == nova_profiles.GROUP_VLESS else here
+                    valid = [r for r in nova_profiles.list_profiles(base) if r.get("valid")]
+                    start = ring.index(here) if here in ring else -1
+                    target = next((g for g in (ring[(start + i) % len(ring)] for i in range(1, len(ring) + 1))
+                                   if g != here and nova_proxy.group_records(valid, g)), "")
+                    if target:
+                        old_selection = nova_profiles.load_selection(base)
+                        nova_profiles.save_selection(base, {"version": 1, "mode": nova_profiles.MODE_GROUP,
+                                                            "group": target})
+                        self._primary_choice_cache = None
+                        new_plan, _eff = self._get_attempt_plan()
+                        ordered = [a for a in new_plan if isinstance(a.get("profile"), dict)
+                                   and a.get("backend") != nova_profiles.BACKEND_WARP_CLI]
+                        explicit = True
+                        self.log_func(f"[RU] [AWG] Группа «{here}» закончилась — переходим к «{target}».")
+                elif not ordered:
+                    ordered = [a for a in attempts if str(a["profile"].get("id") or "") != current_id]
+                if not ordered:
+                    self.log_func("[RU] [AWG] Следующего профиля нет: в выбранном наборе он один.")
+                    return ""
+                try:
+                    stats = nova_profiles.load_stats(get_base_dir())
+                except Exception:
+                    stats = {}
+
+                def _shaky(attempt):
+                    entry = stats.get(str(attempt["profile"].get("id") or "")) or {}
+                    return 1 if int(entry.get("fail_streak") or 0) > 0 else 0
+
+                # A manual switch should land on the first thing that works, not pay ~17 s for each
+                # profile that failed last time (measured: three such in a row before the fourth held).
+                if nova_next is None:
+                    ordered.sort(key=_shaky)
+                self.log_func(f"[RU] [AWG] Переключение на следующий профиль: {reason}.")
+                generation = self._selection_generation
+                self.is_connected = False
+                self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
+                self._awg_recovery_block_until = 0.0
+                tried = 0
+                switch_started = time.monotonic()
+                for attempt in ordered:
+                    if (is_closing or tried >= self.AWG_RECOVERY_PROFILE_BUDGET
+                            or time.monotonic() - switch_started >= nova_profiles.AUTO_MODE_BUDGET_SEC):
+                        break
+                    if self._selection_generation != generation:
+                        return ""
+                    tried += 1
+                    if self._run_profile_attempt(attempt, abort_generation=generation, explicit=explicit):
+                        self._awg_recovery_fail_streak = 0
+                        self.is_connected = True
+                        return str(attempt["profile"].get("id") or "")
+                # Nothing answered: put the previous one back rather than leave the slot empty.
+                if old_selection is not None:
+                    with contextlib.suppress(Exception):
+                        nova_profiles.save_selection(get_base_dir(), old_selection)
+                        self._primary_choice_cache = None
+                previous = next((a for a in attempts if str(a["profile"].get("id") or "") == current_id), None)
+                if previous is not None and self._selection_generation == generation:
+                    if self._run_profile_attempt(previous, abort_generation=generation, explicit=explicit):
+                        self.is_connected = True
+                        self.log_func("[RU] [AWG] Следующие профили не ответили — оставлен прежний.")
+                        return current_id
+                return ""
+            except Exception as e:
+                self.log_func(f"[RU] [AWG] Переключение на следующий профиль не удалось: {e}")
+                return ""
+            finally:
+                self._is_recovering_now = False
 
         def _masque_identity_issued_at(self, config_path):
             try:
@@ -3579,39 +3789,12 @@ try:
         VLESS_READY_TIMEOUT_SEC = 12.0
 
         def _render_vless_runtime_config(self, profile):
-            """Write the Xray configuration for a profile; returns its path, or "" on failure.
-
-            It goes to `profiles/.runtime/` rather than `temp/` because it carries the node's user
-            id, which is a credential, and `temp/` is what gets attached to a problem report (I19).
-            """
+            """Write the selected core's private runtime config without exposing credentials in temp."""
             try:
-                node = nova_profiles.vless_node_of_record(profile)
-                if node is None:
-                    return ""
-                reason = nova_vless.validate(node)
-                if reason:
-                    self.log_func(f"[RU] [VLESS] Профиль {profile.get('name') or ''}: {reason}.")
-                    return ""
-                config = nova_vless.build_xray_config(node, int(self.port))
-                # Xray's own log has to be asked for in the configuration: the helper cannot
-                # redirect it afterwards, because the logger captured stderr at its own start.
-                config["log"] = {"loglevel": "warning", "error": self.vless_log_path.replace("\\", "/")}
-                path = nova_profiles.runtime_config_path(get_base_dir(), str(profile.get("id") or ""))
-                path = os.path.splitext(path)[0] + ".json"
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                payload = json.dumps(config, ensure_ascii=False).encode("utf-8")
-                tmp = path + ".tmp"
-                with open(tmp, "wb") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, path)
+                _engine, path = nova_proxy.prepare_runtime(profile, int(self.port), base=get_base_dir())
                 return path
-            except Exception as e:
-                # Not debug-only: without this line a profile that never got a configuration written
-                # looks exactly like a node that did not answer, and the stats record it as the
-                # node's failure. The reason is local, and the log has to say so.
-                self.log_func(f"[RU] [VLESS] Не удалось подготовить конфигурацию: {type(e).__name__}: {e}")
+            except (OSError, ValueError) as error:
+                self.log_func(f"[RU] [Profiles] Не удалось подготовить конфигурацию: {type(error).__name__}")
                 return ""
 
         def _start_vless_backend(self, profile, abort_generation=None, explicit=True):
@@ -3627,8 +3810,9 @@ try:
             profile_id = str(profile.get("id") or profile.get("name") or "vless").strip()
             previous_config = str(getattr(self, "vless_runtime_config_path", "") or "")
             try:
-                if not os.path.exists(self.nova_xray_path):
-                    self.log_func("[RU] [Diag] VLESS пропущен: nova-xray.exe не найден.")
+                engine = (self.nova_proxy_path if (profile.get("engine") == "mihomo" or profile.get("kind") == nova_profiles.KIND_PROXY and profile.get("engine") != "xray") else self.nova_xray_path)
+                if not os.path.exists(engine):
+                    self.log_func("[RU] [Diag] Профиль пропущен: ядро не найдено.")
                     return False
                 config_path = self._render_vless_runtime_config(profile)
                 if not config_path:
@@ -3651,11 +3835,11 @@ try:
                 time.sleep(0.3)
 
                 if self.is_port_open(self.port):
-                    self.log_func(f"[RU] [VLESS] Порт {self.port} занят. Очищаем старый экземпляр...")
+                    self.log_func(f"[RU] [Profiles] Порт {self.port} занят. Очищаем старый экземпляр...")
                     self._kill_awg_proxy_orphans()
                     self._wait_local_port_closed(self.port, timeout=4.0)
                     if self.is_port_open(self.port):
-                        self.log_func(f"[RU] [VLESS] Порт {self.port} всё ещё занят. Пропускаем профиль {profile_id}.")
+                        self.log_func(f"[RU] [Profiles] Порт {self.port} всё ещё занят. Пропускаем профиль {profile_id}.")
                         # The config is already on disk and carries the node's user id, and the reset
                         # below only deletes the path recorded on the manager -- which is still the
                         # previous profile's, because this one has not been spawned yet (I19).
@@ -3668,7 +3852,7 @@ try:
                     os.remove(self.vless_ready_path)
                 os.makedirs(self.temp_dir, exist_ok=True)
                 cmd = [
-                    self.nova_xray_path, "run",
+                    engine, "run",
                     "--config", config_path,
                     "--ready-file", self.vless_ready_path,
                     "--parent-pid", str(os.getpid()),
@@ -3681,6 +3865,7 @@ try:
                     stdin=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
+                self._attempt_started_helper = True  # a REAL attempt: the failure below is the node's (strikes)
                 self.vless_active_profile_name = profile_id
                 self.vless_runtime_config_path = config_path
                 self.active_backend = "vless"
@@ -3699,25 +3884,25 @@ try:
                     exit_code = proc.poll()
                     if exit_code is not None:
                         # Xray refuses a configuration it cannot build; its own reason is in the log.
-                        self.log_func(f"[RU] [VLESS] Профиль {profile_id}: помощник завершился с кодом {exit_code}.")
+                        self.log_func(f"[RU] [Profiles] Профиль {profile_id}: помощник завершился с кодом {exit_code}.")
                         return False
                     # The port opens the moment the inbound binds, before anything is proven, so the
                     # probe through it is the only readiness that means "traffic passes".
-                    if self.is_port_open(self.port) and self._test_awg_backend_ready(self.port, timeout=4):
+                    if self.is_port_open(self.port) and nova_profile_probe.probe_port(self.port, budget=8)["ok"]:
                         self.is_connected = True
                         self.mark_bootstrap(True)
                         self._remember_successful_awg_profile(profile_id)
                         endpoint = str(profile.get("endpoint") or "?")
-                        self.log_func(f"[RU] [Diag] VLESS профиль сработал: {profile_id} ({endpoint}).")
+                        self.log_func(f"[RU] [Diag] Прокси-профиль сработал: {profile_id} ({endpoint}).")
                         return True
                     time.sleep(0.4)
                 self.log_func(
-                    f"[RU] [VLESS] Профиль {profile_id} не поднялся: трафик не пошёл за "
+                    f"[RU] [Profiles] Профиль {profile_id} не поднялся: трафик не пошёл за "
                     f"{int(ready_budget)} с."
                 )
             except Exception as e:
                 if IS_DEBUG_MODE:
-                    self.log_func(f"[RU] [VLESS] Ошибка запуска профиля {profile_id}: {e}")
+                    self.log_func(f"[RU] [Profiles] Ошибка запуска профиля {profile_id}: {e}")
             self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
             return False
 
@@ -3869,7 +4054,7 @@ try:
             return choice
 
         def get_vpn_label(self):
-            """Primary slot name for the main-window pill: CF AWG, CF MASQUE, PROTON NL, AWG, CF WARP.
+            """Primary slot name: built-in backend or the imported profile's actual protocol.
 
             While nothing carries traffic it names the pending choice (АВТО, CF MASQUE, ...).
             """
@@ -3879,7 +4064,9 @@ try:
                              or getattr(self, "vless_active_profile_name", "") or "")
             connected = bool(getattr(self, "is_connected", False))
             choice = self.get_primary_choice()
-            return nova_vpn_slots.primary_indicator_label(backend, profile_id, connected, choice.get("kind"))
+            return nova_vpn_slots.primary_indicator_label(
+                backend, profile_id, connected, choice.get("kind"),
+                protocol=getattr(self, "active_profile_protocol", ""))
 
         def _normalize_warp_port_specs(self, ports_raw):
             specs = []
@@ -5152,7 +5339,9 @@ try:
 
             _add(self.port)
             _add(self.port_legacy)
-            for p in (1370, 1376, 1374, 1080, 10808):
+            # 1376 is not a WARP fallback any more: the unlisted decision proxy (D75) listens there, and a
+            # listener on it would read as «WARP is up on 1376».
+            for p in (1370, 1374, 1080, 10808):
                 _add(p)
 
             raw = str(os.environ.get("NOVA_WARP_PORT_CANDIDATES", "")).strip()
@@ -5999,6 +6188,29 @@ try:
             pass
         return proxies
 
+    def _api_proxies_cf():
+        """`_api_proxies()` plus the local tunnels that can carry Cloudflare's API when Opera and the
+        relays cannot: Tor's HTTP CONNECT port (1378, no token) while Tor carries, then the primary
+        slot's SOCKS5 port (1370, unauthenticated: browsers take it from the PAC without a login).
+
+        For nova-go only. nova_proton and TorManager take `_api_proxies()` and speak http(s) proxies
+        only, and nova-go reads `socks5://` itself, resolving the name through the tunnel. The tunnels
+        come last: a port that is open does not prove its tunnel carries, and a dead one costs a
+        connect timeout. Loopback routes are never quarantined (nova-go's route memory).
+        """
+        proxies = list(_api_proxies())
+        try:
+            if tor_route_ready() and is_local_port_open_quick(1378):
+                proxies.append("http://127.0.0.1:1378")
+        except Exception:
+            pass
+        try:
+            if is_local_port_open_quick(1370):
+                proxies.append("socks5://127.0.0.1:1370")
+        except Exception:
+            pass
+        return proxies
+
     def _nova_go_api_env(first_proxy=""):
         """Environment for a nova-go Cloudflare API call: the Nova relays as extra routes.
 
@@ -6007,11 +6219,16 @@ try:
         command line, where any local process could read them.
         """
         env = dict(os.environ)
-        routes = [p for p in _api_proxies() if p and p != first_proxy]
+        routes = [p for p in _api_proxies_cf() if p and p != first_proxy]
         if routes:
             env["NOVA_API_PROXY"] = " ".join(routes)
         else:
             env.pop("NOVA_API_PROXY", None)
+        # nova-go remembers which direct route answered and which relays were dead (advisory file).
+        try:
+            env["NOVA_API_STATE"] = os.path.join(get_base_dir(), "temp", "cf_api_state.json")
+        except Exception:
+            env.pop("NOVA_API_STATE", None)
         return env
 
     def _parse_nova_go_events(text, prefix="NOVA_MASQUE"):
@@ -6083,6 +6300,59 @@ try:
         with _wg_identity_locks_guard:
             return _wg_identity_starts_waiting.get(digest, 0) > 0
 
+    # One profile never serves both VPN slots (owner, 2026-11-12): «Nova» as the primary and the same
+    # subscription's nodes in the secondary would otherwise pick the same fastest node. Identity is the
+    # profile's own (a credential hash; a PrivateKey for AWG). `_slot_inflight` covers a start that has
+    # not finished yet, the live state of each slot covers the rest, so two simultaneous starts cannot
+    # both win. Ports cannot clash: the slots listen on 1370 and 1379/1373 whatever they carry.
+    _slot_inflight = {}
+    _slot_inflight_lock = threading.Lock()
+
+    def _slot_claim_start(identity, slot):
+        """Mark `identity` as being started by `slot`; False when the other slot already holds it."""
+        if not identity:
+            return True
+        with _slot_inflight_lock:
+            owner = _slot_inflight.get(identity)
+            if owner and owner != slot:
+                return False
+            _slot_inflight[identity] = slot
+        return True
+
+    def _slot_claim_end(identity, slot):
+        if not identity:
+            return
+        with _slot_inflight_lock:
+            if _slot_inflight.get(identity) == slot:
+                _slot_inflight.pop(identity, None)
+
+    def _identity_held_by_other_slot(identity, slot):
+        """True when the slot other than `slot` is starting or serving this profile identity."""
+        if not identity:
+            return False
+        with _slot_inflight_lock:
+            owner = _slot_inflight.get(identity)
+        if owner and owner != slot:
+            return True
+        try:
+            if slot == "primary":
+                ctl = globals().get("secondary_vpn_controller")
+                runner = ctl.profile_runner(create=False) if ctl is not None else None
+                return bool(runner is not None and runner.held_identity() == identity)
+            wm = globals().get("warp_manager")
+            return bool(wm is not None and getattr(wm, "active_profile_identity", "") == identity)
+        except Exception:
+            return False
+
+    def _yield_secondary_identity(identity):
+        """Ask the reserve to leave `identity`; True when it was on it."""
+        try:
+            ctl = globals().get("secondary_vpn_controller")
+            runner = ctl.profile_runner(create=False) if ctl is not None else None
+            return bool(runner is not None and runner.yield_identity(identity))
+        except Exception:
+            return False
+
     def _pick_free_loopback_port():
         """A free 127.0.0.1 port chosen by the OS (never one of Nova's fixed ports)."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
@@ -6103,6 +6373,10 @@ try:
         SUBS_TIMEOUT_SEC = 180
         BACKFILL_INTERVAL_SEC = 1800.0
         BACKFILL_SETTLE_SEC = 30.0
+        # While WARP or MASQUE registration is waiting for a route to the Cloudflare API (nothing
+        # reached it, so no device was created), the 30-min throttle would hide a tunnel that just
+        # came up: ask the planner every couple of minutes instead (it is cheap and cooldown-gated).
+        UNREACHABLE_RETRY_POLL_SEC = 120.0
         MASQUE_REGISTER_TIMEOUT_SEC = 150
         MASQUE_PROBE_TIMEOUT_SEC = 40
         MASQUE_PROBE_SNI = "www.google.com"
@@ -6118,6 +6392,12 @@ try:
             # One issuing pipeline at a time: a backfill and a manual re-issue never interleave steps.
             self._pipeline_lock = threading.Lock()
             self._masque_failed_at = 0.0
+            # How the last MASQUE registration failed: nova-go exit 20 = no route reached the API.
+            self._masque_unreachable = False
+            self._masque_failed_routes = []
+            self._masque_last_unreachable = False
+            # Kinds (STEP_WARP / STEP_MASQUE) whose last attempt ended "unreachable".
+            self._unreachable_kinds = set()
 
         # -- state -------------------------------------------------------------------------
 
@@ -6181,15 +6461,24 @@ try:
 
         # -- issuing -----------------------------------------------------------------------
 
-        def generate_warp(self, force=False, wait=False):
+        @staticmethod
+        def _lower_thread_priority():
+            """Background issuing yields to the person's own work (Windows THREAD_PRIORITY_BELOW_NORMAL)."""
+            with contextlib.suppress(Exception):
+                kernel32 = ctypes.windll.kernel32
+                kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+
+        def generate_warp(self, force=False, wait=False, background=False):
             def _work():
+                if background:
+                    self._lower_thread_priority()
                 nova_go = self._nova_go_path()
                 if not os.path.exists(nova_go):
                     self.log_func("[WARP-ген] Выпуск невозможен: nova-go.exe не найден.")
                     return False, "nova-go.exe не найден"
                 # Direct first (nova-go's own auto), then local Opera, then the Nova relays, whose
                 # allow-list carries api.cloudflareclient.com: registration survives a blocked API.
-                api_proxy = _api_proxies() or None
+                api_proxy = _api_proxies_cf() or None
                 result = nova_warp_generator.generate(
                     get_base_dir(),
                     nova_go,
@@ -6197,6 +6486,7 @@ try:
                     force=bool(force),
                     api_proxy=api_proxy,
                     progress=self._progress("warp"),
+                    background=bool(background),
                 )
                 if result.get("ok"):
                     best = result.get("best_rtt_ms")
@@ -6206,13 +6496,16 @@ try:
 
             return self._run("warp", _work, wait, "NovaWarpGenerate")
 
-        def issue_proton(self, force=False, wait=False, interactive=False):
+        def issue_proton(self, force=False, wait=False, interactive=False, background=False):
             """`interactive`: the owner pressed the button, so a Proton CAPTCHA (Code 9001) opens a
-            window for them to solve. Unattended runs never pop a window up or block on one."""
+            window for them to solve. Unattended runs never pop a window up or block on one.
+            `background`: an automatic run, below normal thread priority."""
             def _human_verifier(api_host, hv_token, proxy_url):
                 return nova_captcha_window.solve(api_host, hv_token, proxy=proxy_url)
 
             def _work():
+                if background:
+                    self._lower_thread_priority()
                 base = get_base_dir()
                 # What this install's own tunnels and pre-start handshakes proved, never a probe run
                 # for the purpose: nodes that carried traffic keep their places in the new set.
@@ -6292,6 +6585,8 @@ try:
                     return True, f"готово: «{profile_name}»"
                 exit_event = next((e for e in reversed(events) if e.get("ev") == "exit"), None) or {}
                 detail = str(exit_event.get("class") or "").strip() or f"код {result.returncode}"
+                # Exit 20: no route produced an HTTP answer, so Cloudflare created no device.
+                self._masque_last_unreachable = int(result.returncode) == 20
                 self.log_func(f"[Profiles] MASQUE: регистрация не удалась: {detail} (код {result.returncode}).")
                 return False, f"не удалось: {detail}"
 
@@ -6366,10 +6661,17 @@ try:
                     and getattr(wm, "active_backend", "") in getattr(wm, "USERSPACE_BACKENDS", ())
                 ):
                     # The live profile: a second helper with the same key would break the tunnel.
-                    result.update(self._probe_socks_port(int(wm.port)))
+                    if record.get("kind") in (nova_profiles.KIND_VLESS, nova_profiles.KIND_PROXY):
+                        result.update(nova_profile_probe.probe_port(int(wm.port), budget=self.TEST_PROBE_BUDGET_SEC))
+                    else:
+                        result.update(self._probe_socks_port(int(wm.port)))
                     result["message"] = ("работает (активный профиль)" if result["ok"]
                                          else "активный профиль не пропускает трафик")
-                    record_it = True
+                    record_it = result.pop("_record", True)
+                elif record.get("kind") in (nova_profiles.KIND_VLESS, nova_profiles.KIND_PROXY):
+                    result.update(nova_profile_probe.test_record(
+                        record, base, should_stop=lambda: is_closing, note_pid=_note_awg_check_pid))
+                    record_it = result.pop("_record", False)
                 elif record.get("kind") == nova_profiles.KIND_MASQUE:
                     result.update(self._test_masque_profile(record))
                     record_it = result.pop("_record", True)
@@ -6695,7 +6997,8 @@ try:
             """
             now = time.time()
             with self._lock:
-                if now - self._backfill_at < self.BACKFILL_INTERVAL_SEC:
+                interval = self.UNREACHABLE_RETRY_POLL_SEC if self._unreachable_kinds else self.BACKFILL_INTERVAL_SEC
+                if now - self._backfill_at < interval:
                     return False
                 self._backfill_at = now
             threading.Thread(target=self._backfill_worker, daemon=True, name="NovaProfilesBackfill").start()
@@ -6728,13 +7031,16 @@ try:
                     self.log_func(f"[Profiles] Не удалось решить, что выпускать: {type(e).__name__}")
                     return
                 if not steps:
+                    # Nothing left to issue (or still cooling down for a longer reason): the fast
+                    # polling for a new route to the Cloudflare API has nothing to wait for.
+                    self._unreachable_kinds.clear()
                     if IS_DEBUG_MODE:
                         self.log_func("[Profiles] Свои профили и мосты Tor свежие — выпуск не нужен.")
                     return
                 self.log_func("[Profiles] Выпуск своих профилей после подключения: "
                               + "; ".join(f"{step} — {why}" for step, why in steps) + ". "
                               "Текущее подключение не трогаем: новые профили применятся при следующем переключении.")
-                self._run_steps(steps, force=False)
+                self._run_steps(steps, force=False, background=True)
             finally:
                 self._pipeline_lock.release()
 
@@ -6784,31 +7090,139 @@ try:
                 masque_failed_at=self._masque_failed_at,
                 now=time.time(),
                 proxies=_api_proxies(),
+                cf_routes=self._cf_routes_now(),
+                masque_unreachable=self._masque_unreachable,
+                masque_failed_routes=self._masque_failed_routes,
                 subscriptions_due=subscriptions_due,
+                ledger=nova_issue_policy.load(base),
+                app_version=CURRENT_VERSION,
             )
             if not os.path.exists(self._nova_go_path()):
                 steps = [s for s in steps if s[0] not in (nova_issuance.STEP_WARP, nova_issuance.STEP_MASQUE)]
             return steps
 
-        def _run_steps(self, steps, force):
+        # Steps that register something or scan the network: only these wait for a calm PC.
+        _ISSUING_STEPS = (nova_issuance.STEP_WARP, nova_issuance.STEP_MASQUE, nova_issuance.STEP_PROTON,
+                          nova_issuance.STEP_PROTON_FRESH)
+        GATE_LOG_EVERY_SEC = 1800.0
+
+        def _pause(self, seconds):
+            waited = 0.0
+            while waited < seconds:
+                if is_closing:
+                    return False
+                time.sleep(0.5)
+                waited += 0.5
+            return True
+
+        def _gate_open(self):
+            """Android D45 gate: no issuing while the channel/CPU is busy or the battery is low."""
+            try:
+                opened, why = nova_issue_policy.check_gate(should_stop=lambda: is_closing)
+            except Exception as e:
+                self.log_func(f"[Profiles] Не удалось измерить загрузку ПК ({type(e).__name__}) — выпуск идёт без проверки.")
+                return True
+            if not opened:
+                now = time.time()
+                if now - getattr(self, "_gate_logged_at", 0.0) >= self.GATE_LOG_EVERY_SEC:
+                    self._gate_logged_at = now
+                    self.log_func(f"[Profiles] Выпуск своих профилей отложен: {why}. Повторим, когда станет свободно.")
+            return opened
+
+        def _cf_routes_now(self):
+            """Credential-free keys of the Cloudflare API routes nova-go would get right now."""
+            try:
+                return nova_warp_generator.route_keys(_api_proxies_cf())
+            except Exception:
+                return []
+
+        def _warp_failed_unreachable(self, since):
+            """True when the WARP run that started at `since` ended because no route reached the API."""
+            try:
+                state = nova_warp_generator.load_state(get_base_dir())
+                return bool(state.get("failed_unreachable")) and float(state.get("failed_at") or 0.0) >= since
+            except Exception:
+                return False
+
+        def _stamp(self, kind, ok, force, unreachable=False):
+            """Ledger entry after an issuing step: success stamps this version, an automatic failure backs off.
+
+            A run that never reached the Cloudflare API is not an attempt: nothing was registered, and
+            letting it count would spend the 1 h / 3 h / 12 h / 24 h back-off (and the per-version
+            attempt cap) on a network that is down, not on a set that cannot be issued.
+            """
+            if not ok and (force or unreachable):
+                return  # a manual failure is the owner's retry, not the schedule's
+            with contextlib.suppress(Exception):
+                nova_issue_policy.record_attempt(get_base_dir(), kind, CURRENT_VERSION, bool(ok))
+
+        def _warp_set_is_useful(self):
+            try:
+                profiles = nova_warp_generator.load_state(get_base_dir()).get("profiles")
+                return len(profiles or {}) >= nova_issue_policy.MIN_USEFUL_WARP_PROFILES
+            except Exception:
+                return False
+
+        def _run_steps(self, steps, force, background=False, _retry=False):
+            """Run the planned steps. `background` = the automatic pipeline: issuing steps wait for a calm
+            PC, run at low priority and are spaced STEP_SPACING_SEC apart; a manual run (force) never waits.
+
+            A WARP or MASQUE step that ends "unreachable" (no route got an answer from Cloudflare, so
+            nothing was registered) is retried once at the end of the run when a route to the API
+            exists now that did not at its start (a tunnel came up meanwhile); otherwise it waits for
+            the planner (short cooldown, `UNREACHABLE_RETRY_POLL_SEC` polling, lifted by a new route).
+            """
+            deferred = False
+            issued_one = False
+            routes_at_start = set(self._cf_routes_now())
+            unreachable_failed = []
             for step, _why in steps:
                 if is_closing:
                     return
+                if background and step in self._ISSUING_STEPS:
+                    if deferred:
+                        continue
+                    if issued_one and not self._pause(nova_issue_policy.STEP_SPACING_SEC):
+                        return
+                    if not self._gate_open():
+                        # Not a failure: forget the throttle stamp so the 5-minute heartbeat asks again.
+                        deferred = True
+                        with self._lock:
+                            self._backfill_at = 0.0
+                        continue
+                    issued_one = True
                 try:
                     if step == nova_issuance.STEP_WARP:
-                        self.generate_warp(force=force, wait=True)
+                        step_started = time.time()
+                        ok = (self.generate_warp(force=force, wait=True, background=True) if background
+                              else self.generate_warp(force=force, wait=True))
+                        unreachable = (not ok) and self._warp_failed_unreachable(step_started)
+                        self._stamp(nova_issue_policy.KIND_WARP, ok and self._warp_set_is_useful(), force,
+                                    unreachable=unreachable)
+                        self._note_unreachable(step, ok, unreachable, unreachable_failed)
                     elif step == nova_issuance.STEP_MASQUE:
+                        self._masque_last_unreachable = False
                         ok = self.register_masque(wait=True, replace=force)
+                        unreachable = (not ok) and bool(self._masque_last_unreachable)
                         if not ok:
                             self._masque_failed_at = time.time()
-                        elif force:
-                            self._drop_older_masque_profiles(get_base_dir(), self._newest_masque_profile_id())
+                            self._masque_unreachable = unreachable
+                            self._masque_failed_routes = sorted(routes_at_start) if unreachable else []
+                        else:
+                            self._masque_unreachable = False
+                            self._masque_failed_routes = []
+                            if force:
+                                self._drop_older_masque_profiles(get_base_dir(), self._newest_masque_profile_id())
+                        self._note_unreachable(step, ok, unreachable, unreachable_failed)
                     elif step == nova_issuance.STEP_PROTON:
-                        self.issue_proton(force=force, wait=True)
+                        ok = (self.issue_proton(force=force, wait=True, background=True) if background
+                              else self.issue_proton(force=force, wait=True))
+                        self._stamp(nova_issue_policy.KIND_PROTON, ok, force)
                     elif step == nova_issuance.STEP_PROTON_FRESH:
                         # Forced on purpose: every ordinary guard says the set is fresh, and every
                         # one of them is looking at the clock rather than at the nodes.
-                        self.issue_proton(force=True, wait=True)
+                        ok = self.issue_proton(force=True, wait=True)
+                        self._stamp(nova_issue_policy.KIND_PROTON, ok, True)
                     elif step == nova_issuance.STEP_PROTON_RTT:
                         self.measure_proton_distances(force=force)
                     elif step == nova_issuance.STEP_TOR_BRIDGES:
@@ -6821,6 +7235,21 @@ try:
                         self.refresh_subscriptions(force=force, wait=True, only_due=not force)
                 except Exception as e:
                     self.log_func(f"[Profiles] Шаг выпуска «{step}» упал: {type(e).__name__}")
+            if unreachable_failed and not _retry and not is_closing:
+                appeared = sorted(set(self._cf_routes_now()) - routes_at_start)
+                if appeared:
+                    self.log_func("[Profiles] К API Cloudflare появился новый маршрут "
+                                  f"({', '.join(appeared)}) — повторяем регистрацию, которая не дошла до сервера.")
+                    self._run_steps([(step, "появился новый маршрут к API") for step in unreachable_failed],
+                                    force=force, background=background, _retry=True)
+
+        def _note_unreachable(self, step, ok, unreachable, unreachable_failed):
+            """Book how a WARP/MASQUE step ended for the fast re-poll and the end-of-run retry."""
+            if unreachable:
+                self._unreachable_kinds.add(step)
+                unreachable_failed.append(step)
+            else:
+                self._unreachable_kinds.discard(step)
 
         def measure_proton_distances(self, force=False):
             """TCP 443 connect time to every Proton node: the «nearest first» order of the queue.
@@ -6882,6 +7311,115 @@ try:
         except Exception:
             return False
 
+    # Nova list batch scan (nova_list_pages / nova_subscriptions.scan_nova_list): HTTPS 204 through
+    # each node in batches of PAGE_SIZE from the head of the list, more pages while fewer than MIN_ALIVE
+    # are alive. Sockets are bound to the physical adapter so an active VPN does not answer for the
+    # node; with no adapter found and a VPN up nothing is probed. A connect scans only to
+    # CONNECT_MIN_ALIVE and kicks the rest as a background top-up (run_nova_list_scan_for_connect).
+    # One scan at a time; the verdicts land in profile-stats, which «Профили» re-reads every 1.5 s.
+    _nova_list_scan_lock = threading.Lock()
+    _nova_list_scan_kick = {"running": False, "again": False}
+    _nova_list_scan_preempt = {"want": 0}  # a foreground (connect) scan waiting: the background one yields
+
+    def run_nova_list_scan(force_first=True, budget_sec=nova_profiles.AUTO_MODE_BUDGET_SEC,
+                           should_abort=None, log=None, min_alive=nova_list_pages.MIN_ALIVE, background=False):
+        say = log or _profiles_log
+        base = get_base_dir()
+        engine = nova_proxy.engine_path()
+        if not os.path.isfile(engine):
+            say("[Nova list] Проверка пропущена: nova-proxy.exe не найден.")
+            return None
+        interface = nova_list_pages.detect_physical_interface(log=say)
+        if not interface:
+            vpn_up = True  # cannot tell = assume a tunnel: better no scan than a scan through it
+            with contextlib.suppress(Exception):
+                vpn_up = bool(is_vpn_active_func())
+            if not nova_list_pages.unbound_probe_allowed(interface, vpn_up):
+                say("[Nova list] Проверка пропущена: физический адаптер не найден, а VPN включён — "
+                    "пинг ушёл бы через туннель.")
+                return None
+            say("[Nova list] VPN не активен — проверка идёт без привязки к адаптеру.")
+        records = {}
+
+        def proxy_of(profile_id):
+            record = records.get(profile_id)
+            if record is None:
+                for row in nova_profiles.list_profiles(base):
+                    records[row["id"]] = row
+                record = records.get(profile_id)
+            if record is None:
+                return None
+            try:
+                node = nova_proxy.record_node(record)
+            except (OSError, ValueError):
+                return None
+            # probe-list cannot confirm a chained node; it would only answer "dependency".
+            return None if node.dependencies else node.proxy
+
+        # Lists are downloaded direct or through the working local VPN proxy (never a dead path).
+        proxies = []
+        with contextlib.suppress(Exception):
+            if is_local_port_open_quick(1371):
+                proxies.append("http://127.0.0.1:1371")
+        probe = nova_list_pages.probe_runner(
+            engine, proxy_of,
+            interface_provider=lambda: nova_list_pages.detect_physical_interface() or interface)
+
+        def aborted():
+            return (is_closing or bool(should_abort and should_abort())
+                    or (background and _nova_list_scan_preempt["want"] > 0))
+
+        if not background:
+            _nova_list_scan_preempt["want"] += 1
+        with _nova_list_scan_lock:
+            if not background:
+                _nova_list_scan_preempt["want"] -= 1
+            try:
+                return nova_subscriptions.scan_nova_list(
+                    base, probe, force_first=force_first, budget_sec=budget_sec, min_alive=min_alive,
+                    should_abort=aborted, proxies=proxies, log=say)
+            except Exception as e:
+                say(f"[Nova list] Проверка не удалась: {type(e).__name__}")
+                return None
+
+    def kick_nova_list_scan(reason="", force_first=True):
+        """Scan toward MIN_ALIVE on a background thread (the chip clicked, or a connect's top-up).
+
+        A kick while one runs asks it to go round once more (it also does so after yielding to a connect).
+        """
+        if _nova_list_scan_kick["running"]:
+            _nova_list_scan_kick["again"] = True
+            return False
+        _nova_list_scan_kick["running"] = True
+
+        def _worker():
+            first = bool(force_first)
+            try:
+                if reason:
+                    _profiles_log(f"[Nova list] Фоновая проверка: {reason}.")
+                while True:
+                    _nova_list_scan_kick["again"] = False
+                    result = run_nova_list_scan(force_first=first, background=True)
+                    first = False
+                    yielded = result is not None and result.stop == "aborted" and not is_closing
+                    if is_closing or not (_nova_list_scan_kick["again"] or yielded):
+                        break
+            finally:
+                _nova_list_scan_kick["running"] = False
+
+        threading.Thread(target=_worker, daemon=True, name="NovaListScan").start()
+        return True
+
+    def run_nova_list_scan_for_connect(force_first=True, budget_sec=nova_profiles.AUTO_MODE_BUDGET_SEC,
+                                       should_abort=None, log=None):
+        """The scan a connect waits for: stops at CONNECT_MIN_ALIVE live nodes, then the top-up to
+        MIN_ALIVE goes on in the background (nova_list_pages.top_up_needed)."""
+        result = run_nova_list_scan(force_first=force_first, budget_sec=budget_sec, should_abort=should_abort,
+                                    log=log, min_alive=nova_list_pages.CONNECT_MIN_ALIVE)
+        if nova_list_pages.top_up_needed(result) and not is_closing:
+            kick_nova_list_scan(f"доскан до {nova_list_pages.MIN_ALIVE} живых", force_first=False)
+        return result
+
     _tor_pac_watcher_state = {"started": False}
 
     def start_tor_pac_watcher(log_func=None):
@@ -6922,14 +7460,14 @@ try:
 
     # ============================================================================================
     # Two VPN slots (resources/nova_vpn_slots.py). The primary is WarpManager on 1370; the secondary
-    # is Opera (1371), Tor (1375/1378) or an imported profile of the user's own (1379/1380), kept up
+    # is Opera (1371), Tor (1375/1378) or an imported profile of the user's own (1379/1373), kept up
     # by SecondaryVpnController. VpnSlotsRuntime measures the primary's exit country and publishes
     # temp/vpn-egress.json for the helper processes.
 
     class SecondaryProfileRunner:
         """An imported profile (VLESS node or own .conf) served as the reserve VPN.
 
-        The primary owns port 1370 and one helper process; this owns 1379 (SOCKS5) and 1380 (HTTP
+        The primary owns port 1370 and one helper process; this owns 1379 (SOCKS5) and 1373 (HTTP
         CONNECT) and a second helper process of its own. Two ports because the reserve has two kinds
         of consumer: browsers take the SOCKS5 token out of the PAC, while tcp_proxy.py, the Telegram
         relay and the app transport plans all dial one HTTP CONNECT port under the frozen label
@@ -6965,6 +7503,12 @@ try:
         WALK_BUDGET = 4
         # After a walk that found nothing, the slot waits before walking again.
         WALK_PAUSE_SEC = 300.0
+        # A port another program holds is not a verdict on any profile: look again soon instead of
+        # waiting out the five minutes a walk of dead nodes earns (2026-11-12, delegator on 1380 before the port moved to 1373).
+        PORT_RETRY_SEC = 60.0
+        # Nova-list members are scanned (HTTPS 204 from the physical adapter) before the walk, as
+        # for the primary «Nova»: the walk budget goes to nodes that answered, not to the list head.
+        NOVA_SCAN_BUDGET_SEC = 60.0
 
         def __init__(self, log_func=None):
             self.log_func = log_func or _profiles_log
@@ -6989,6 +7533,8 @@ try:
             self._country_for = ""
             self._walking = False
             self._collision_logged = ""
+            self._port_fault = 0
+            self._port_fault_logged = ""
             base = get_base_dir()
             self._ready_path = os.path.join(base, "temp", "vless-ready-secondary.json")
             self._xray_log_path = os.path.join(base, "temp", "nova-xray-secondary.log")
@@ -7122,6 +7668,35 @@ try:
             """The reserve stopped carrying traffic: take the next profile of the choice."""
             return self._walk(-1, reason, still_current)
 
+        def held_identity(self):
+            """The identity of the profile this slot serves right now, "" when none is running."""
+            with self._lock:
+                process = self._process
+                if not (self._running and self._profile_id and process is not None):
+                    return ""
+                identity = self._profile_identity
+            try:
+                return identity if process.poll() is None else ""
+            except Exception:
+                return ""
+
+        def yield_identity(self, identity):
+            """The primary needs this profile: stop serving it and walk on. True when it was served here."""
+            if not identity or self.held_identity() != identity:
+                return False
+            with self._lock:
+                self._health = (0.0, False)
+                self._next_walk_at = 0.0
+                leaving = self._profile_id
+            self.log_func(f"[VPN] Дополнительный VPN: профиль {leaving} отдан основному VPN.")
+            self._stop_process()
+            with self._lock:
+                self._profile_id = ""
+                self._profile_identity = ""
+            threading.Thread(target=lambda: self._walk(-1, "профиль нужен основному VPN", lambda: True),
+                             daemon=True, name="NovaSecondaryYield").start()
+            return True
+
         def stop(self):
             with self._lock:
                 self._running = False
@@ -7135,14 +7710,22 @@ try:
 
         # -- the walk ------------------------------------------------------------------------
 
-        def _build_plan(self, choice):
+        def _build_plan(self, choice, still_current=None):
             base = get_base_dir()
             group = str((choice or {}).get("group") or "").strip()
             profile = str((choice or {}).get("profile") or "").strip()
+            # «Авто» ring steps (nova_vpn_slots.RING_*): the Nova list, and the owner's own Custom profiles
+            # without it. A named «Свой» choice carries the plain group and gets everything.
+            only_nova = group == nova_vpn_slots.RING_NOVA
+            skip_nova = group == nova_vpn_slots.RING_CUSTOM_OWN
+            if only_nova or skip_nova:
+                group = nova_profiles.GROUP_CUSTOM
             if profile:
                 sel = {"version": 1, "mode": nova_profiles.MODE_PROFILE, "group": group, "profile": profile}
             elif group:
                 sel = {"version": 1, "mode": nova_profiles.MODE_GROUP, "group": group}
+                if only_nova:
+                    sel["subscription"] = nova_profiles.NOVA_LIST_SUBSCRIPTION
             else:
                 return []
             try:
@@ -7154,9 +7737,61 @@ try:
                 plan = nova_profiles.build_attempt_plan(records, sel, stats=stats)
             except Exception:
                 return []
-            return [a for a in plan
+            plan = [a for a in plan
                     if isinstance(a, dict) and isinstance(a.get("profile"), dict)
                     and a.get("backend") != nova_profiles.BACKEND_WARP_CLI]
+            if skip_nova:
+                plan = [a for a in plan if a["profile"].get("subscription") != nova_profiles.NOVA_LIST_SUBSCRIPTION]
+            if profile or group != nova_profiles.GROUP_CUSTOM:
+                return plan  # a pinned node is never reordered or widened (I1)
+            return self._order_nova_list(plan, still_current)
+
+        def _order_nova_list(self, plan, still_current=None):
+            """The Custom group's Nova-list members, scanned: alive by ping, then the rest, dead last.
+
+            Same rule as the primary «Nova» (`_order_nova_list_by_scan`). A scan that cannot run
+            leaves the plan as it was.
+            """
+            nova_id = nova_profiles.NOVA_LIST_SUBSCRIPTION
+            member_ids = [str(a["profile"].get("id") or "") for a in plan
+                          if a["profile"].get("subscription") == nova_id]
+            if len(member_ids) < 2:
+                return plan
+
+            def aborted():
+                return is_closing or (callable(still_current) and not still_current())
+
+            try:
+                result = run_nova_list_scan_for_connect(force_first=False, budget_sec=self.NOVA_SCAN_BUDGET_SEC,
+                                                        should_abort=aborted, log=self.log_func)
+            except Exception:
+                return plan
+            results = dict(result.results) if result is not None else {}
+            if not results or aborted():
+                return plan
+            members = set(member_ids)
+            by_id = {str(a["profile"].get("id") or ""): a for a in plan}
+            alive = [pid for pid in nova_list_pages.sort_by_ping(member_ids, results)
+                     if results.get(pid) is not None]
+            dead = [pid for pid in member_ids if pid in results and results[pid] is None]
+            middle = [a for a in plan
+                      if str(a["profile"].get("id") or "") not in members
+                      or str(a["profile"].get("id") or "") not in results]
+            return [by_id[pid] for pid in alive] + middle + [by_id[pid] for pid in dead]
+
+        def _note_port_fault(self, port):
+            """One of the slot's own ports is held by someone else: say who, once, and stand down."""
+            self._port_fault = int(port)
+            holder = None
+            with contextlib.suppress(Exception):
+                holder = nova_port_holder.port_holder(port)
+            marker = f"{port}:{holder[0] if holder else ''}"
+            if self._port_fault_logged != marker:
+                self._port_fault_logged = marker
+                self.log_func(
+                    f"[VPN] Дополнительный VPN: порт 127.0.0.1:{port} занят процессом "
+                    f"{nova_port_holder.describe_holder(holder)} — профили здесь не при чём, "
+                    f"запуск отложен на {int(self.PORT_RETRY_SEC)} с. Освободите порт.")
 
         def _primary_identity(self):
             """The WireGuard identity the primary tunnel is using right now, "" when it uses none."""
@@ -7197,7 +7832,7 @@ try:
                         self._tried_ids = set()
                     tried_ids = set(self._tried_ids)
                     self._walking = True
-                plan = self._build_plan(choice)
+                plan = self._build_plan(choice, still_current)
                 with self._lock:
                     self._plan = plan
                 if not plan:
@@ -7220,8 +7855,10 @@ try:
                     with self._lock:
                         self._tried_ids = set()
                 tried = 0
+                walk_started = time.monotonic()
                 for index, attempt in enumerate(plan):
-                    if is_closing or not still_current() or tried >= self.WALK_BUDGET:
+                    if (is_closing or not still_current() or tried >= self.WALK_BUDGET
+                            or time.monotonic() - walk_started >= nova_vpn_slots.AUTO_MODE_BUDGET_SEC):
                         break
                     record = attempt["profile"]
                     profile_id = str(record.get("id") or "")
@@ -7241,13 +7878,33 @@ try:
                                 f"[VPN] Дополнительный VPN: профиль {profile_id} пропущен — "
                                 "его ключ занят основным VPN.")
                         continue
+                    if identity and _identity_held_by_other_slot(identity, "secondary"):
+                        if self._collision_logged != profile_id:
+                            self._collision_logged = profile_id
+                            self.log_func(
+                                f"[VPN] Дополнительный VPN: профиль {profile_id} пропущен — "
+                                "его уже использует основной VPN.")
+                        continue
+                    if not _slot_claim_start(identity, "secondary"):
+                        continue
                     tried += 1
                     with self._lock:
                         self._index = index
                         self._tried_ids.add(profile_id)
                         tried_ids.add(profile_id)
-                    if self._start_one(attempt, reason, still_current):
+                    try:
+                        started_ok = self._start_one(attempt, reason, still_current)
+                    finally:
+                        _slot_claim_end(identity, "secondary")
+                    if started_ok:
                         return True
+                    if self._port_fault:
+                        # Our own port is taken: no other profile can start either, and none of
+                        # them failed. Nothing was recorded; try again soon.
+                        with self._lock:
+                            self._tried_ids.discard(profile_id)
+                            self._next_walk_at = time.time() + self.PORT_RETRY_SEC
+                        return False
                 if still_current() and not is_closing:
                     with self._lock:
                         self._next_walk_at = time.time() + self.WALK_PAUSE_SEC
@@ -7267,15 +7924,21 @@ try:
             self._stop_process()
             if not still_current() or is_closing:
                 return False
-            if is_local_port_open_quick(self.SOCKS_PORT, timeout=0.4):
+            self._port_fault = 0
+            for port in (self.SOCKS_PORT, self.HTTP_PORT):
+                if not is_local_port_open_quick(port, timeout=0.4):
+                    continue
                 # Someone still holds our port: our own previous helper mid-exit, or a leftover.
                 for _ in range(16):
                     time.sleep(0.25)
-                    if not is_local_port_open_quick(self.SOCKS_PORT, timeout=0.25):
+                    if not is_local_port_open_quick(port, timeout=0.25):
                         break
                 else:
-                    self.log_func(f"[VPN] Дополнительный VPN: порт {self.SOCKS_PORT} занят — профиль {profile_id} пропущен.")
+                    # Both ports, not only SOCKS: nova-proxy refuses to start when either is taken
+                    # (exit 2), and that used to be booked as the profile failing.
+                    self._note_port_fault(port)
                     return False
+            self._port_fault_logged = ""
             started = time.monotonic()
             ok = False
             try:
@@ -7380,16 +8043,11 @@ try:
                 return self._await_ready(proc, profile_id, still_current)
 
         def _start_vless(self, record, profile_id, still_current):
-            wm = globals().get("warp_manager")
-            xray = str(getattr(wm, "nova_xray_path", "") or "") if wm is not None else ""
-            if not xray or not os.path.exists(xray):
-                self.log_func("[VPN] Дополнительный VPN: nova-xray.exe не найден.")
+            xray = nova_proxy.engine_for_record(record, get_base_dir())
+            if not os.path.exists(xray):
+                self.log_func("[VPN] Дополнительный VPN: ядро профиля не найдено.")
                 return False
-            node = nova_profiles.vless_node_of_record(record)
-            if node is None or nova_vless.validate(node):
-                return False
-            config = nova_vless.build_xray_config(node, self.SOCKS_PORT, http_port=self.HTTP_PORT)
-            config["log"] = {"loglevel": "warning", "error": self._xray_log_path.replace("\\", "/")}
+            config = nova_proxy.config_for_record(record, self.SOCKS_PORT, self.HTTP_PORT)
             cfg_path = self._runtime_path(profile_id, ".json")
             os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
             tmp = cfg_path + ".tmp"
@@ -7433,11 +8091,11 @@ try:
                 if is_local_port_open_quick(self.SOCKS_PORT, timeout=0.3):
                     # The port opens when the listener binds, before anything is proven; the payload
                     # probe through it is what says traffic passes (O5).
-                    if probe_socks5_payload(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC):
+                    if nova_profile_probe.probe_port(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC)["ok"]:
                         if not is_local_port_open_quick(self.HTTP_PORT, timeout=0.3):
                             # Both listeners or neither: the slot is consumed through the HTTP
                             # CONNECT port by tcp_proxy.py, the Telegram relay and the app transport
-                            # plans, so a reserve whose SOCKS works and whose 1380 never bound would
+                            # plans, so a reserve whose SOCKS works and whose 1373 never bound would
                             # report itself up and fail every one of them.
                             self.log_func(f"[VPN] Дополнительный VPN: профиль {profile_id} поднял SOCKS, "
                                           f"но порт {self.HTTP_PORT} не открылся — берём другой узел.")
@@ -7530,7 +8188,9 @@ try:
 
         # Opera restarts itself (EU direct -> EU over WARP -> US in «Авто»); «Авто» moves on to Tor
         # only when none of that brought the proxy back for this long (1.44: 90 s, was 180 s).
-        OPERA_AUTO_FAIL_SEC = 90.0
+        # Owner 2026-11-14: «Авто» spends at most AUTO_GROUP_BUDGET_SEC (120 s) on one group of the ring.
+        # Opera is three regions (EU, US, AS), so each gets a third.
+        OPERA_AUTO_FAIL_SEC = nova_vpn_slots.AUTO_GROUP_BUDGET_SEC / 3
         # Tor walks its own entries; a "failed" that stays failed this long moves «Авто» on.
         TOR_AUTO_FAIL_GRACE_SEC = 15.0
         OPERA_RETURN_BASE_SEC = 20 * 60.0
@@ -7538,7 +8198,9 @@ try:
         OPERA_TRIAL_BUDGET_SEC = 120.0
         # Our own Proton group inside «Авто» (D35): the runner walks the group's nodes itself, and a
         # group that carried nothing for this long moves «Авто» on to Tor.
-        PROFILE_AUTO_FAIL_SEC = 75.0
+        PROFILE_AUTO_FAIL_SEC = nova_vpn_slots.AUTO_GROUP_BUDGET_SEC
+        # Tor that is still bootstrapping (not «failed») after this long yields to the next group.
+        TOR_AUTO_BUDGET_SEC = nova_vpn_slots.AUTO_GROUP_BUDGET_SEC
 
         def __init__(self, log_func=None):
             self.log_func = log_func or _profiles_log
@@ -7561,6 +8223,9 @@ try:
             self._trial_round = 0
             self._next_trial_at = 0.0
             self._remembered_key = None
+            # The ring step now served is the Nova list: «Авто» puts it before Opera (owner 2026-11-14),
+            # so the periodic return-to-Opera trial must not pull the slot off it.
+            self._on_nova = False
             # One switch at a time, for its whole duration: two overlapping switches (a menu click and
             # an «Авто» step) could otherwise leave both Opera and Tor running, or neither. The watchdog
             # polls under _lock, never under this one.
@@ -7674,17 +8339,27 @@ try:
 
         @staticmethod
         def _ring(choice, last):
-            """secondary_attempts, minus the Proton step of «Авто» when no Proton profile exists yet."""
+            """Auto skips missing/invalid saved nodes and empty profile groups."""
             attempts = nova_vpn_slots.secondary_attempts(choice, last)
             if choice.get("mode") != nova_vpn_slots.SECONDARY_AUTO:
                 return attempts
-            have = False
-            with contextlib.suppress(Exception):
-                have = any(str(r.get("group") or "") == nova_profiles.GROUP_PROTON
-                           for r in nova_profiles.list_profiles(get_base_dir()))
-            if have:
-                return attempts
-            return [a for a in attempts if a[0] != nova_vpn_slots.SECONDARY_PROFILE] or attempts
+            records = []
+            try:
+                records = nova_profiles.list_profiles(get_base_dir())
+            except (OSError, ValueError) as error:
+                _profiles_log(f"[VPN] Не удалось прочитать профили для Auto: {type(error).__name__}.")
+            valid = [r for r in records if r.get("valid", True)]
+            ids = {str(r.get("id") or "") for r in valid}
+            groups = {str(r.get("group") or "") for r in valid}
+            nova_id = nova_vpn_slots.NOVA_LIST_SUBSCRIPTION
+            has_nova = any(r.get("subscription") == nova_id for r in valid)
+            has_own_custom = any(r.get("group") in ("Custom", "VLESS") and r.get("subscription") != nova_id
+                                 for r in valid)
+            return [a for a in attempts if a[0] != nova_vpn_slots.SECONDARY_PROFILE
+                    or (has_nova if a[1] == nova_vpn_slots.RING_NOVA
+                        else has_own_custom if a[1] == nova_vpn_slots.RING_CUSTOM_OWN
+                        else a[1] in ids or a[1] in groups
+                        or a[1] == "Custom" and "VLESS" in groups)]
 
         def apply_now(self, reason=""):
             """The choice changed in the UI: switch at once, keeping a reserve that already fits."""
@@ -7694,6 +8369,10 @@ try:
             with self._lock:
                 choice = nova_vpn_slots.secondary_choice(load_routing_settings())
                 current = {"kind": self.kind, "region": self.region, "entry": self.entry}
+                if choice["mode"] == nova_vpn_slots.SECONDARY_AUTO:
+                    remembered = nova_vpn_slots.load_last(get_base_dir()).get("secondary")
+                    if remembered:
+                        current = remembered
                 previous_profile = dict(self.profile_choice)
                 self.mode = choice["mode"]
                 self.profile_choice = {"group": choice.get("profile_group", ""),
@@ -7705,8 +8384,11 @@ try:
                 generation = self._generation
                 attempt = self._attempts[0]
                 if attempt[0] == nova_vpn_slots.SECONDARY_PROFILE:
-                    # The reserve is "the same" only when it is the same choice, not the same kind:
-                    # switching from one imported group to another must really switch.
+                    if self.mode == nova_vpn_slots.SECONDARY_AUTO:
+                        target = str(attempt[1])
+                        self.profile_choice = ({"group": target.partition("/")[0], "profile": target}
+                                               if "/" in target else {"group": target, "profile": ""})
+                    # Compare the actual Auto attempt, not the stale manual settings block.
                     same = (self.kind == nova_vpn_slots.SECONDARY_PROFILE
                             and previous_profile == self.profile_choice)
                 else:
@@ -7722,7 +8404,7 @@ try:
             if same and self.is_up():
                 if attempt[0] == nova_vpn_slots.SECONDARY_OPERA and opm is not None:
                     with contextlib.suppress(Exception):
-                        opm.failover.set_allow_alternate(self.mode == nova_vpn_slots.SECONDARY_AUTO)
+                        opm.failover.set_allow_alternate(False)
                 self.log_func(f"[VPN] Дополнительный VPN: {self.label()} уже работает — переподключение не нужно.")
                 return True
             self._activate(generation, attempt, str(reason or "выбор изменён"))
@@ -7767,15 +8449,34 @@ try:
             except Exception:
                 pass
 
+        @staticmethod
+        def _is_nova_target(value):
+            """A ring target that is the built-in Nova list: its ring token, or one of its nodes."""
+            target = str(value or "")
+            if target == nova_vpn_slots.RING_NOVA:
+                return True
+            if "/" not in target:
+                return False
+            try:
+                for record in nova_profiles.list_profiles(get_base_dir()):
+                    if str(record.get("id") or "") == target:
+                        return record.get("subscription") == nova_profiles.NOVA_LIST_SUBSCRIPTION
+            except Exception:
+                pass
+            return False
+
         def _activate(self, generation, attempt, reason):
             kind, value = attempt
             opm = globals().get("opera_proxy_manager")
+            on_nova = (kind == nova_vpn_slots.SECONDARY_PROFILE and self.mode == nova_vpn_slots.SECONDARY_AUTO
+                       and self._is_nova_target(value))
             with self._switch_lock:
                 with self._lock:
                     if not self._still_current(generation):
                         return
                     self._activating = True
                     self.kind = kind
+                    self._on_nova = on_nova
                     if kind == nova_vpn_slots.SECONDARY_OPERA:
                         self.region = nova_vpn_slots.normalize_opera_region(value)
                         # Opera serves the slot again: a pending return-to-Opera trial is moot, and a
@@ -7784,9 +8485,11 @@ try:
                     elif kind == nova_vpn_slots.SECONDARY_TOR:
                         self.entry = nova_vpn_slots.normalize_tor_entry(value)
                     elif self.mode == nova_vpn_slots.SECONDARY_AUTO:
-                        # A step of the «Авто» ring: the group, not a pinned node; the trial back to
-                        # Opera that _advance_locked scheduled must survive the switch.
-                        self.profile_choice = {"group": str(value or ""), "profile": ""}
+                        # A saved successful node is exact; later ring steps walk whole groups.
+                        # Preserve the return-to-Opera trial scheduled by _advance_locked.
+                        target = str(value or "")
+                        self.profile_choice = ({"group": target.partition("/")[0], "profile": target}
+                                               if "/" in target else {"group": target, "profile": ""})
                     else:
                         self._reset_trial()
                     self._attempt_started = time.time()
@@ -7813,16 +8516,14 @@ try:
                             self.profile_runner().apply(choice, lambda g=generation: self._still_current(g))
                     elif kind == nova_vpn_slots.SECONDARY_OPERA:
                         region = self.region
-                        auto_note = (" — при сбое допускается US"
-                                     if self.mode == nova_vpn_slots.SECONDARY_AUTO and region == "EU" else "")
-                        self.log_func(f"[VPN] Дополнительный VPN: Opera {region} ({reason}){auto_note}.")
+                        self.log_func(f"[VPN] Дополнительный VPN: Opera {region} ({reason}).")
                         self._stop_tor_unless_needed()
                         if opm is not None and self._still_current(generation):
                             country = _opera_region_to_country(region)
                             restart = str(getattr(opm, "country", "") or "").upper() != country
                             opm.configure_country(country)
                             with contextlib.suppress(Exception):
-                                opm.failover.set_allow_alternate(self.mode == nova_vpn_slots.SECONDARY_AUTO)
+                                opm.failover.set_allow_alternate(False)
                             if restart:
                                 with contextlib.suppress(Exception):
                                     opm.stop()
@@ -7903,11 +8604,11 @@ try:
                             daemon=True, name="NovaSecondaryProfileWalk").start()
                     if self.mode != nova_vpn_slots.SECONDARY_AUTO:
                         return
-                    # «Авто» on Proton: the group walks its own nodes, and when none carried traffic
-                    # for PROFILE_AUTO_FAIL_SEC the ring moves on (Tor). Opera is tried back below.
+                    # Auto walks the saved node or group, then advances after sustained failure.
                     since = max(self._attempt_started, self._last_good)
                     if not up and since and now - since >= self.PROFILE_AUTO_FAIL_SEC:
-                        self._advance_locked(now, self._generation, f"Proton не отвечает {int(now - since)} с")
+                        target = self.profile_choice.get("group") or "профиль"
+                        self._advance_locked(now, self._generation, f"{target} не отвечает {int(now - since)} с")
                         return
                 if self.mode != nova_vpn_slots.SECONDARY_AUTO:
                     return
@@ -7917,6 +8618,8 @@ try:
                     if not up and since and now - since >= self.OPERA_AUTO_FAIL_SEC:
                         self._advance_locked(now, generation, f"Opera не отвечает {int(now - since)} с")
                     return
+                if self._on_nova:
+                    return  # the Nova list leads the ring: no return-to-Opera trial from it
                 # On Tor or Proton: try Opera back now and then; Tor that gave up moves the ring on.
                 if self._trial_started:
                     if opera_usable:
@@ -7944,6 +8647,9 @@ try:
                 if (kind == nova_vpn_slots.SECONDARY_TOR and state == "failed"
                         and now - self._attempt_started >= self.TOR_AUTO_FAIL_GRACE_SEC):
                     self._advance_locked(now, generation, "Tor не подключился ни одним способом")
+                elif (kind == nova_vpn_slots.SECONDARY_TOR and not up
+                        and now - max(self._attempt_started, self._last_good) >= self.TOR_AUTO_BUDGET_SEC):
+                    self._advance_locked(now, generation, f"Tor не подключился за {int(self.TOR_AUTO_BUDGET_SEC)} с")
 
         def _schedule_trial(self, now):
             delay = min(self.OPERA_RETURN_MAX_SEC, self.OPERA_RETURN_BASE_SEC * (2 ** min(self._trial_round, 6)))
@@ -7957,7 +8663,7 @@ try:
             try:
                 opm.configure_country(_opera_region_to_country(self.region))
                 with contextlib.suppress(Exception):
-                    opm.failover.set_allow_alternate(True)
+                    opm.failover.set_allow_alternate(False)
                 opm.start()
             except Exception as e:
                 safe_trace(f"[VPN] Opera trial start failed: {e}")
@@ -7978,6 +8684,34 @@ try:
                 self._schedule_trial(now)
             self._generation += 1
             self._activate_async(self._generation, attempt, why)
+
+        def next_now(self):
+            """Manual «next» for the secondary slot: the next node of its ring or profile group.
+
+            Blocks while a profile starts, so call it from a worker. False when there is nothing
+            to move to (a fixed Opera region or Tor has a ring of one).
+            """
+            with self._lock:
+                if not self.running or self._activating:
+                    return False
+                generation = self._generation
+                if self.kind != nova_vpn_slots.SECONDARY_PROFILE:
+                    if len(self._attempts) < 2:
+                        return False
+                    self._advance_locked(time.time(), generation, "кнопка «>»")
+                    return True
+                runner = self.profile_runner()
+            with runner._lock:
+                ids = [str((a.get("profile") or {}).get("id") or "") for a in (runner._plan or [])]
+                here = runner._profile_id
+                # A manual switch is not a failure: the pause after a failed walk does not apply.
+                runner._next_walk_at = 0.0
+            if here in ids and here == ids[-1] or len(ids) <= 1 and here in ids:
+                return "end"
+            moved = bool(runner.advance("кнопка «>»", lambda g=generation: self._still_current(g)))
+            if moved:
+                self._refresh_pac()
+            return moved
 
         def _advance_profile(self, runner, generation):
             """Walk the reserve profile's group on a worker: a start blocks for seconds.
@@ -8011,18 +8745,25 @@ try:
                         entry = nova_vpn_slots.normalize_tor_entry(attempt_entry)
                 key = (self.kind, entry)
             else:
-                key = (self.kind, self.region)
+                opm = globals().get("opera_proxy_manager")
+                region = nova_vpn_slots.normalize_opera_region(getattr(opm, "country", ""), self.region)
+                key = (self.kind, region)
             if key == self._remembered_key:
                 return
             self._remembered_key = key
             base = get_base_dir()
 
             def _save():
-                with contextlib.suppress(Exception):
+                try:
                     if key[0] == nova_vpn_slots.SECONDARY_TOR:
                         nova_vpn_slots.remember_secondary(base, key[0], entry=key[1])
                     else:
                         nova_vpn_slots.remember_secondary(base, key[0], region=key[1])
+                except OSError as error:
+                    with self._lock:
+                        if self._remembered_key == key:
+                            self._remembered_key = None
+                    self.log_func(f"[VPN] Не удалось сохранить последний дополнительный VPN: {type(error).__name__}.")
 
             threading.Thread(target=_save, daemon=True, name="NovaVpnRemember").start()
 
@@ -8066,6 +8807,15 @@ try:
             self._primary_key = None
             self._primary_country = ""
             self._country_key = None
+            self._primary_measured_at = 0.0
+            self._secondary_key = None
+            self._secondary_country = ""
+            self._secondary_measured_at = 0.0
+            self._secondary_probe_due = 0.0
+            self._secondary_probe_running = False
+            self._secondary_probe_failures = 0
+            self._last_auto_countries = None
+            self._dns_ai_routes = nova_dns_ai.RouteLatencyMonitor()
             self._probe_due = 0.0
             self._probe_failures = 0
             self._probe_running = False
@@ -8112,6 +8862,123 @@ try:
             live = self._live_key()
             with self._lock:
                 return self._primary_country if live is not None and self._country_key == live else ""
+
+        def primary_measured_foreign(self):
+            live = self._live_key()
+            with self._lock:
+                age = time.time() - self._primary_measured_at
+                return bool(live is not None and self._country_key == live
+                            and self._primary_measured_at > 0
+                            and 0 <= age <= nova_vpn_slots.EGRESS_FOREIGN_TRUST_SEC
+                            and nova_vpn_slots.is_foreign_country(self._primary_country))
+
+        @staticmethod
+        def _secondary_live_key():
+            ctl = get_secondary_vpn_controller(create=False)
+            if not bool(globals().get("is_service_active", False)) or ctl is None or not ctl.running:
+                return None
+            kind = ctl.serving_kind()
+            if kind == nova_vpn_slots.SECONDARY_PROFILE:
+                helper = ctl.profile_runner(create=False)
+                proc = getattr(helper, "_process", None)
+            elif kind == nova_vpn_slots.SECONDARY_TOR:
+                helper = globals().get("tor_manager")
+                if helper is None:
+                    return None
+                return (kind, id(helper), getattr(helper, "_generation", 0))
+            else:
+                helper = globals().get("opera_proxy_manager")
+                proc = getattr(helper, "process", None)
+            if proc is None or proc.poll() is not None:
+                return None
+            return (kind, id(helper), proc.pid)
+
+        def secondary_country(self):
+            live = self._secondary_live_key()
+            with self._lock:
+                age = time.time() - self._secondary_measured_at
+                if (live is None or live != self._secondary_key or self._route_secondary_up is False
+                        or self._secondary_measured_at <= 0
+                        or not 0 <= age <= nova_vpn_slots.EGRESS_FOREIGN_TRUST_SEC):
+                    return ""
+                return self._secondary_country
+
+        def secondary_foreign(self):
+            return nova_vpn_slots.is_foreign_country(self.secondary_country())
+
+        def dns_ai_route_snapshot(self):
+            routes = {}
+            installed = bool(globals().get("_nrpt_state", {}).get("system_dns_ai"))
+            if installed and globals().get("is_service_active", False):
+                primary = self._live_key()
+                secondary = self._secondary_live_key()
+                with self._lock:
+                    primary_up = self._route_primary_up is not False
+                    secondary_up = self._route_secondary_up is not False
+                if primary is not None and primary_up:
+                    wm = globals().get("warp_manager")
+                    routes["warp-socks"] = (primary, "socks5", int(wm.port))
+                if secondary is not None and secondary_up:
+                    ports = nova_vpn_slots.secondary_ports(secondary[0])
+                    kind = "socks5" if ports.get("socks_port") else "http"
+                    routes["opera-http"] = (secondary, kind, ports.get("socks_port") or ports["http_port"])
+                if routes:
+                    # D48: DIRECT goes first while this real DoH probe answers; a VPN is only
+                    # the fallback. Without a VPN DIRECT is the sole route and needs no probe.
+                    routes["direct"] = (("direct",), "direct", 0)
+            self._dns_ai_routes.refresh(routes)
+            return self._dns_ai_routes.snapshot(routes)
+
+        def _refresh_secondary_exit(self, up, now):
+            key = self._secondary_live_key() if up else None
+            with self._lock:
+                if key != self._secondary_key:
+                    self._secondary_key = key
+                    self._secondary_country = ""
+                    self._secondary_measured_at = 0.0
+                    self._secondary_probe_due = now + 2.0
+                    self._secondary_probe_failures = 0
+                if key is None or self._secondary_probe_running or now < self._secondary_probe_due:
+                    return
+                self._secondary_probe_running = True
+            threading.Thread(target=self._probe_secondary_worker, args=(key,), daemon=True,
+                             name="NovaSecondaryExit").start()
+
+        def _probe_secondary_worker(self, key):
+            try:
+                ports = nova_vpn_slots.secondary_ports(key[0])
+                kind = "socks5" if ports.get("socks_port") else "http"
+                port = ports.get("socks_port") or ports["http_port"]
+                try:
+                    result = nova_exit_probe.probe_exit_country(kind, port, budget=12.0)
+                except nova_exit_probe.ProbeError:
+                    with self._lock:
+                        if key != self._secondary_key:
+                            return
+                        first = self._secondary_probe_failures == 0
+                        self._secondary_probe_failures += 1
+                        delay = self.EXIT_BACKOFF_SEC[min(self._secondary_probe_failures - 1,
+                                                         len(self.EXIT_BACKOFF_SEC) - 1)]
+                        self._secondary_probe_due = time.time() + delay
+                    if first:
+                        self.log_func("[VPN] Страна дополнительного VPN не определилась; повторим проверку позже.")
+                    return
+                country = nova_vpn_slots.normalize_country(result.get("country"))
+                if key != self._secondary_live_key():
+                    return
+                with self._lock:
+                    if key != self._secondary_key:
+                        return
+                    changed = country != self._secondary_country
+                    self._secondary_country = country
+                    self._secondary_measured_at = time.time()
+                    self._secondary_probe_due = time.time() + self.EXIT_REFRESH_SEC
+                    self._secondary_probe_failures = 0
+                if changed:
+                    self.log_func(f"[VPN] Дополнительный VPN выходит из {country} (проверено по IP).")
+            finally:
+                with self._lock:
+                    self._secondary_probe_running = False
 
         def ensure_started(self):
             with self._lock:
@@ -8163,6 +9030,7 @@ try:
                     self._primary_key = key
                     self._primary_country = country
                     self._country_key = key if country else None
+                    self._primary_measured_at = 0.0
                     self._probe_due = now + 2.0
                     self._probe_failures = 0
             if primary_up and key and now >= self._probe_due:
@@ -8177,18 +9045,18 @@ try:
             secondary_label = ""
             with contextlib.suppress(Exception):
                 secondary_label = ctl.label() if ctl is not None else "EU"
-            secondary_country = ""
-            with contextlib.suppress(Exception):
-                secondary_country = ctl.secondary_country() if ctl is not None else ""
             if route_secondary is not None:
                 secondary_up = bool(active and route_secondary)
             else:
                 secondary_up = bool(active and ctl is not None and ctl.is_up())
+            self._refresh_secondary_exit(secondary_up, now)
+            secondary_country = self.secondary_country() if secondary_up else ""
             country = self.primary_country() if primary_up else ""
             state = nova_vpn_slots.make_egress_state(
                 primary_up=primary_up, primary_kind=primary_kind, primary_label=primary_label,
                 primary_country=country, secondary_up=secondary_up, secondary_kind=secondary_kind,
-                secondary_label=secondary_label, secondary_country=secondary_country, now=now,
+                secondary_label=secondary_label, secondary_country=secondary_country,
+                dns_ai=bool((globals().get("dns_ai_active_for_routing") or (lambda: False))()), now=now,
             )
             core = json.dumps({k: v for k, v in state.items() if k != "updated_at"}, sort_keys=True)
             if core != self._last_state_core or now - self._last_write_at >= self.HEARTBEAT_SEC:
@@ -8200,7 +9068,14 @@ try:
                     safe_trace(f"[VPN] vpn-egress.json write failed: {e}")
 
             foreign = bool(primary_up and state["primary"]["foreign"])
-            if self._last_foreign is not None and foreign != self._last_foreign:
+            auto_countries = (self.primary_measured_foreign(), self.secondary_foreign(),
+                              tuple(nova_vpn_slots.ai_apps_auto_slots(
+                                  primary_up=primary_up, primary_country=country,
+                                  secondary_up=secondary_up, secondary_country=secondary_country,
+                                  secondary_kind=secondary_kind)),
+                              bool(state.get("dns_ai")))
+            if ((self._last_foreign is not None and foreign != self._last_foreign)
+                    or (self._last_auto_countries is not None and auto_countries != self._last_auto_countries)):
                 pm = globals().get("pac_manager")
                 if pm is not None:
                     with contextlib.suppress(Exception):
@@ -8209,6 +9084,13 @@ try:
                         pm.generate_pac(warp_override=route_primary, opera_override=route_secondary)
                         pm.refresh_system_options()
             self._last_foreign = foreign
+            self._last_auto_countries = auto_countries
+            dns_routes = self.dns_ai_route_snapshot()
+            if globals().get("_nrpt_state", {}).get("system_dns_ai") and get_dns_ai_effective_choice() == "dns_ai":
+                save_json_safe(os.path.join(get_base_dir(), "temp", "dns-ai-route.json"), {
+                    "active": True, "servers": globals().get("_dns_ai_route_servers", lambda: sorted(NOVA_DNS_AI_SERVERS))(),
+                    "owner_pid": os.getpid(), "updated": time.time(), **dns_routes,
+                })
 
             if primary_up and not self._prev_primary_up:
                 base = get_base_dir()
@@ -8272,16 +9154,16 @@ try:
                     self._probe_due = time.time() + self.EXIT_REFRESH_SEC
                     self._primary_country = country
                     self._country_key = key
+                    self._primary_measured_at = time.time()
                     log_now = (key, country) != self._logged_exit
                     if log_now:
                         self._logged_exit = (key, country)
                 if log_now:
                     if nova_vpn_slots.is_foreign_country(country):
-                        self.log_func(f"[VPN] Основной VPN ({label}) выходит из {country}: список EU идёт через него, "
-                                      "дополнительный VPN — в резерве.")
+                        self.log_func(f"[VPN] Основной VPN ({label}) выходит из {country} (проверено по IP).")
                     else:
                         self.log_func(f"[VPN] Основной VPN ({label}) выходит из {country or 'неизвестной страны'}: "
-                                      "список EU остаётся на дополнительном VPN.")
+                                      "зарубежный выход не подтверждён.")
             finally:
                 with self._lock:
                     self._probe_running = False
@@ -8757,23 +9639,61 @@ try:
                     ru_route_parts.append(last_resort)
                 ru_route = "; ".join(ru_route_parts)
 
-                # YouTube: RU-list order while the primary exits abroad. With a Russian (or not yet
-                # measured) exit the primary reaches Google from inside the DPI, which drops YouTube
-                # ClientHellos per flow -- 10 s stalls on a third of new connections (G81) -- so the
-                # secondary goes first and the primary stays behind it as a fallback. Not with Tor as
-                # the secondary: video over Tor is too slow, YouTube stays primary-first (D23).
-                # Only browsers on «Auto» get this: «Осн.»/«Доп.» build a full-mode PAC whose single
-                # route is returned before any list is consulted.
-                youtube_slots = nova_vpn_slots.youtube_route_slots(
-                    bool(warp_active and primary_foreign), secondary_kind)
-                youtube_route = nova_vpn_slots.route_chain(
-                    youtube_slots,
-                    primary_up=warp_active,
-                    secondary_up=secondary_active,
-                    primary_tokens=primary_route,
-                    secondary_tokens=secondary_route,
-                    last_resort=last_resort,
-                )
+                browser_auto = pac_config.get("mode") == "hybrid" and not pac_config.get("tor_pending")
+                telegram_web_route = None
+                if browser_auto:
+                    main_slots, second_slots = nova_vpn_slots.browser_auto_slots(
+                        primary_up=warp_active, secondary_up=secondary_active,
+                        primary_foreign=bool(slots_runtime and slots_runtime.primary_measured_foreign()),
+                        secondary_foreign=bool(slots_runtime and slots_runtime.secondary_foreign()),
+                    )
+                    ru_route, eu_route = (
+                        nova_vpn_slots.route_chain(
+                            slots, primary_up=warp_active, secondary_up=secondary_active,
+                            primary_tokens=primary_route, secondary_tokens=secondary_route,
+                            last_resort=closed_route,
+                        ) for slots in (main_slots, second_slots)
+                    )
+                    # Telegram web (t.me, telegram.org, web.telegram.org, telesco.pe, telegra.ph ...) in
+                    # browser Auto must open whenever any VPN is up, whatever the Telegram *client* row
+                    # says («Напрямую» pinned everything but t.me DIRECT, where DPI hangs the page's
+                    # css/js/images; G133). Not a geo-block, so a Russian-exit primary is a valid
+                    # fallback: the second goes first (a hang does not fall through in Chromium, and the
+                    # primary's RU-exit MASQUE hangs these hosts), the primary behind it.
+                    telegram_web_route = nova_vpn_slots.route_chain(
+                        ["secondary", "primary"], primary_up=warp_active, secondary_up=secondary_active,
+                        primary_tokens=primary_route, secondary_tokens=secondary_route,
+                        last_resort=closed_route,
+                    )
+
+                # Main-class names (main.txt, YouTube) for browsers on «Auto» (owner, 2026-11-12; D55):
+                # DIRECT first, the VPN only where direct does not open. The first half is measured, not
+                # guessed: `route_verdict_direct_hosts` are the names whose direct TLS probe has passed
+                # twice (the winws strategy beats the block), and the PAC sends exactly those DIRECT.
+                # Everything else on the list keeps the main chain. While no VPN can carry the main
+                # chain at all (none up, or one whose exit is not proven foreign) the names are not
+                # shut out any more: they go DIRECT, where the strategy at least gets a try. Names of
+                # `second.txt` stay closed until a foreign exit exists -- they need one by definition.
+                # YouTube has no route of its own any more: it is a main-class name like the rest.
+                main_class_route = ru_route
+                auto_direct_hosts = []
+                if browser_auto:
+                    if ru_route == closed_route:
+                        main_class_route = "DIRECT"
+                    with contextlib.suppress(Exception):
+                        listed = set(ru_domains) | set(youtube_domains)
+                        auto_direct_hosts = [h for h in route_verdict_direct_hosts() if h in listed]
+                        # YouTube rides the owner's pinned strategy (ALT11, D62), so it is DIRECT until a fresh
+                        # verdict says it does not open. Waiting for two clean probes per host (a minute or more
+                        # after every start) sent the first YouTube requests to the primary VPN, whose RU exit
+                        # hangs them (G127, G130); «unknown is not direct» stays for the rest of main.txt.
+                        if _env_bool_global("NOVA_YOUTUBE_PIN", True):
+                            bad_now = set(route_verdict_bad_hosts())
+                            auto_direct_hosts = sorted(set(auto_direct_hosts) | {
+                                str(h).strip().lower() for h in youtube_domains
+                                if str(h).strip() and str(h).strip().lower() not in bad_now
+                            })
+                youtube_route = main_class_route
 
                 # Browser Discord traffic also uses plain PAC fallbacks.
                 # App Discord traffic is routed separately from browser PAC.
@@ -8809,10 +9729,37 @@ try:
                 whatsapp_mode = get_routing_app_mode("whatsapp", routing_settings)
                 discord_route = _route_for_app_mode(discord_mode, discord_route)
                 whatsapp_route = _route_for_app_mode(whatsapp_mode, ru_route)
+                if discord_mode == "auto":
+                    # Discord «Авто» (owner, 2026-11-13): сначала напрямую (winws), VPN — только там, где
+                    # прямая проба Discord-хоста провалилась. Приложение ходит через этот PAC, и без
+                    # этого его HTTP/WebSocket (в том числе сигнальный канал голоса) шёл в VPN, а
+                    # голосовой UDP уже напрямую — два разных выхода у одного звонка.
+                    with contextlib.suppress(Exception):
+                        dc_all = {str(d).strip().lower() for d in discord_domains if str(d).strip()}
+                        dc_unsafe = nova_route_verdicts.unsafe_direct_domains(dc_all, route_verdict_bad_hosts())
+                        auto_direct_hosts = sorted(set(auto_direct_hosts) | (dc_all - dc_unsafe))
                 spotify_mode = get_routing_app_mode("spotify", routing_settings)
                 spotify_route = _route_for_app_mode(spotify_mode, eu_route)
                 ai_apps_mode = get_routing_app_mode("ai_apps", routing_settings)
                 ai_apps_route = _route_for_app_mode(ai_apps_mode, eu_route)
+                if ai_apps_mode == "auto":
+                    # «Авто» for AI apps (owner 2026-11-14): main when its exit is not RU/BY, else second when
+                    # its exit is not; with neither, DIRECT only if DNS-AI carries the lookups, otherwise closed.
+                    ai_secondary_kind = (nova_vpn_slots.SECONDARY_TOR if secondary_is_tor
+                                         else nova_vpn_slots.SECONDARY_PROFILE if secondary_is_profile
+                                         else nova_vpn_slots.SECONDARY_OPERA)
+                    ai_slots = nova_vpn_slots.ai_apps_auto_slots(
+                        primary_up=warp_active,
+                        primary_country=slots_runtime.primary_country() if hasattr(slots_runtime, "primary_country") else "",
+                        secondary_up=secondary_active,
+                        secondary_country=slots_runtime.secondary_country() if hasattr(slots_runtime, "secondary_country") else "",
+                        secondary_kind=ai_secondary_kind,
+                    )
+                    ai_apps_route = nova_vpn_slots.route_chain(
+                        ai_slots, primary_up=warp_active, secondary_up=secondary_active,
+                        primary_tokens=primary_route, secondary_tokens=secondary_route,
+                        last_resort="DIRECT" if (globals().get("dns_ai_active_for_routing") or (lambda _s=None: False))(routing_settings) else closed_route,
+                    )
                 pac_mode = str(pac_config.get("mode") or "hybrid").strip().lower()
                 pac_full_route = _route_for_target(pac_config.get("full_target"), strict=True)
                 # Без хвоста DIRECT сайты из exclude (госуслуги, банки, маркетплейсы
@@ -8860,6 +9807,22 @@ try:
                 spotify_js = "{" + ",".join(f'"{d}":1' for d in sorted(SPOTIFY_DOMAINS)) + "}"
                 ai_apps_js = "{" + ",".join(f'"{d}":1' for d in sorted(AI_APP_DOMAINS)) + "}"
                 youtube_js = "{" + ",".join(f'"{d}":1' for d in sorted(youtube_domains)) + "}"
+                auto_direct_js = "{" + ",".join(f'"{d}":1' for d in sorted(auto_direct_hosts)) + "}"
+                # Hosts on no list (D75): the proxy on 1376 races direct against main/second for an https host
+                # with no verdict; a host it judged leaves the proxy -- direct_ok goes DIRECT, direct_bad takes the
+                # main chain. Only while a VPN can carry main (main_class_route is DIRECT when none can).
+                unlisted_direct_hosts, unlisted_vpn_hosts, unlisted_decider_js = [], [], ""
+                if browser_auto and main_class_route != "DIRECT" and nova_unlisted_route.unlisted_proxy_enabled():
+                    with contextlib.suppress(Exception):
+                        _listed_now = set(ru_domains) | set(youtube_domains) | set(user_ru_domains) | set(eu_domains) | set(exclude_domains)
+                        _ud, _uv = route_verdict_unlisted_hosts()
+                        unlisted_direct_hosts = [h for h in _ud if h not in _listed_now][:MAX_UNLISTED_PAC_HOSTS]
+                        unlisted_vpn_hosts = [h for h in _uv if h not in _listed_now][:MAX_UNLISTED_PAC_HOSTS]
+                    unlisted_decider_js = (
+                        '    if (url.substring(0, 6) === "https:" && !isIpV4 && !isIpV6 && host.indexOf(".") > 0 && '
+                        '!/\\.(ru|su|local|lan|internal)$/.test(host)) return "PROXY 127.0.0.1:1376; DIRECT";\n')
+                unlisted_direct_js = "{" + ",".join(f'"{d}":1' for d in sorted(unlisted_direct_hosts)) + "}"
+                unlisted_vpn_js = "{" + ",".join(f'"{d}":1' for d in sorted(unlisted_vpn_hosts)) + "}"
 
                 # AI-домены (те же, что разблокирует NRPT) не должны уходить в EU
                 # kill-switch: DNS для них уже развязан правилами, а blackhole
@@ -8916,6 +9879,11 @@ try:
                                 ai_second_domains, _verdicts, _unblockers)
                     except Exception:
                         ai_region_direct = set()
+                if browser_auto:
+                    # List membership keeps its fail-closed route even with a DNS unblocker.
+                    ai_second_route = eu_route
+                    ai_region_direct = set()
+                    ai_unlock_guard = ""
                 ai_region_direct_js = "{" + ",".join(f'"{d}":1' for d in sorted(ai_region_direct)) + "}"
                 ai_unlock_guard = (
                     '    if (matchDomain(ai_region_direct, host)) return "DIRECT";\n'
@@ -8978,13 +9946,29 @@ try:
                     ("spotify", spotify_mode, spotify_route),
                     ("ai_apps", ai_apps_mode, ai_apps_route),
                 ):
+                    if _list_name == "telegram" and browser_auto and telegram_web_route:
+                        # Весь веб Telegram, а не только t.me: страница t.me тянет css/js с
+                        # telegram.org и картинки с *.telesco.pe, а при «Напрямую» они шли DIRECT
+                        # и висли под DPI. Пин «Напрямую/Осн./Доп.» относится к клиенту Telegram.
+                        app_domain_priority += (
+                            f'    if (matchDomain(telegram, host)) return "{telegram_web_route}";\n'
+                        )
+                        continue
                     if str(_mode or "auto").strip().lower() != "auto":
                         app_domain_priority += (
                             f'    if (matchDomain({_list_name}, host)) return "{_route}";\n'
                         )
 
+                wininet_empty_route = "PROXY 127.0.0.1:1" if browser_auto else "DIRECT"
+                # Адрес Cloudflare для клиента WinINET: цепочка без единого понятного ему токена (только
+                # живой SOCKS5) -> DIRECT; закрытый слот и цепочки с PROXY/DIRECT остаются как есть (G144).
+                _cf_tokens = [t.strip() for t in str(ru_route).split(";") if t.strip()]
+                _cf_live_socks = any(t.upper().startswith("SOCKS5") and t != closed_route for t in _cf_tokens)
+                _cf_other = any(not t.upper().startswith("SOCKS5") for t in _cf_tokens)
+                cf_ip_route_wininet = "DIRECT" if (_cf_live_socks and not _cf_other) else ru_route
+                dns_ai_route = "DIRECT" if (ru_route == closed_route or not _cf_tokens) else f"DIRECT; {ru_route}"
                 pac_content = f"""
-    function FindProxyForURL(url, host) {{
+    function FindProxyForURL(url, host, wininet) {{
     host = (host || "").toLowerCase();
     if (host.length > 1 && host.charAt(host.length - 1) === ".") {{
         host = host.substring(0, host.length - 1);
@@ -9007,6 +9991,20 @@ try:
     }}
     if (host.indexOf(":") > -1 && /^\\[?(fe[89ab][0-9a-f]?:|f[cd][0-9a-f]{{0,2}}:)/.test(host)) {{
         return "DIRECT";
+    }}
+    // Relay hosts of NovaGram (Telegram client that reads this PAC through WinINET): the rotating worker
+    // zones kws<N>[-M].<zone> and everything under nova-app.eu. They are not Telegram's addresses and no
+    // VPN has to carry them: with only a SOCKS5 main slot the lists and the Cloudflare branch sent them to
+    // a chain WinINET cannot use, which collapsed to the closed port and cut NovaGram off (2026-11-14).
+    if (/^kws\\d+(-\\d+)?\\./.test(host) || /\\.nova-app\\.eu$/.test(host)) {{
+        return "DIRECT";
+    }}
+    // DNS-AI (dns./cf./ru.dns-ai.ru), как DoH-адрес, указанный в самом браузере: сначала напрямую -- по
+    // стратегии winws, которую Nova держит для этих имён, -- и только если соединение не поднялось, через
+    // VPN, пока он подключён. cf.dns-ai.ru стоит за Cloudflare и в «Авто» попадал в ветку Cloudflare-адресов:
+    // только VPN, а WinINET-клиенту и вовсе закрытый порт (G144).
+    if (host === "dns-ai.ru" || /\\.dns-ai\\.ru$/.test(host)) {{
+        return "{dns_ai_route}";
     }}
     var pac_mode = {json.dumps(pac_mode)};
     var pac_full_route = {json.dumps(pac_full_route)};
@@ -9031,6 +10029,9 @@ var ai_region_direct = {ai_region_direct_js};
     var spotify = {spotify_js};
     var ai_apps = {ai_apps_js};
     var youtube = {youtube_js};
+    var auto_direct = {auto_direct_js};
+    var unlisted_direct = {unlisted_direct_js};
+    var unlisted_vpn = {unlisted_vpn_js};
     var user_ru_ips = {user_ru_ips_js};
     var user_eu_ips = {user_eu_ips_js};
     var ru_ips = {ru_ips_js};
@@ -9135,7 +10136,11 @@ var ai_region_direct = {ai_region_direct_js};
             }}
         }}
 {telegram_ip_priority}        if (matchIpEntries(host, cloudflare_ips)) {{
-            return "{ru_route}";
+            // Клиент, который ходит на адрес, а не на имя (NovaGram: WSS-релей на CF-адреса из своего DoH,
+            // Qt спрашивает PAC про IP), хоста не называет, и список по имени ему не помогает. Когда
+            // цепочка состоит только из SOCKS5, WinINET (wininet=true) не получит из неё ни одного
+            // токена и уйдёт на закрытый порт: Telegram «Напрямую» оставался без связи (G144).
+            return wininet ? "{cf_ip_route_wininet}" : "{ru_route}";
         }}
         for (var i = 0; i < ru_ips.length; i++) {{
             var entry = ru_ips[i];
@@ -9190,16 +10195,19 @@ var ai_region_direct = {ai_region_direct_js};
     if (matchDomain(eu_over_exclude, host)) return "{eu_route}";
     if (matchDomain(exclude, host)) return "DIRECT";
 {app_domain_priority}{ai_unlock_guard}    if (matchDomain(eu, host)) return "{eu_route}";
+    if (matchDomain(auto_direct, host)) return "DIRECT";
     if (matchDomain(youtube, host)) return "{youtube_route}";
-    if (matchDomain(ru, host)) return "{ru_route}";
+    if (matchDomain(ru, host)) return "{main_class_route}";
     if (matchDomain(discord, host)) return "{discord_route}";
     if (matchDomain(telegram, host)) return "{telegram_route}";
     if (matchDomain(whatsapp, host)) return "{whatsapp_route}";
     // Cloudflare IP routing is a fallback for unknown domains only.
     // Explicit domain lists above must keep their selected geography.
     if (!isIpV4 && !isIpV6 && anyIpMatches(resolveHostIps(host), cloudflare_ips)) return "{ru_route}";
-    
-    return "DIRECT";
+
+    if (matchDomain(unlisted_direct, host)) return "DIRECT";
+    if (matchDomain(unlisted_vpn, host)) return "{main_class_route}";
+{unlisted_decider_js}    return "DIRECT";
 }}
 
 // WinINET/WinHTTP вызывают FindProxyForURLEx, если она есть, и только её; Chrome и Firefox
@@ -9211,7 +10219,7 @@ var ai_region_direct = {ai_region_direct_js};
 // выброшен, PROXY сохранён; не осталось ничего — DIRECT, как и было до G97. Закрытый порт
 // (прибитый слот лежит) остаётся закрытым и для них.
 function FindProxyForURLEx(url, host) {{
-    var parts = String(FindProxyForURL(url, host) || "DIRECT").split(";");
+    var parts = String(FindProxyForURL(url, host, true) || "DIRECT").split(";");
     var out = [];
     for (var i = 0; i < parts.length; i++) {{
         var token = parts[i].replace(/^\\s+|\\s+$/g, "");
@@ -9220,7 +10228,7 @@ function FindProxyForURLEx(url, host) {{
         if (/^SOCKS5\\s/i.test(token)) continue;
         out.push(token);
     }}
-    return out.length ? out.join("; ") : "DIRECT";
+    return out.length ? out.join("; ") : "{wininet_empty_route}";
 }}
 """
                 pac_temp_path = f"{self.pac_file}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -9276,6 +10284,8 @@ function FindProxyForURLEx(url, host) {{
                         eu_note = f"через дополнительный VPN ({secondary_name})"
                     else:
                         eu_note = "зарубежного выхода сейчас нет"
+                    if browser_auto:
+                        eu_note = "Auto: дополнительный первым; резерв только с подтверждённым зарубежным выходом"
                     self.log_func(f"[PAC] EU маршрут: {eu_route} ({eu_note})")
 
                 # RU route for logging (includes RU + Discord)
@@ -9294,11 +10304,6 @@ function FindProxyForURLEx(url, host) {{
                     self._last_youtube_route_state = youtube_route
                     if not warp_active and not secondary_active:
                         yt_note = "оба VPN недоступны"
-                    elif youtube_slots[0] == "secondary":
-                        yt_note = (
-                            f"выход основного VPN не за рубежом, первым {secondary_name}"
-                            if secondary_active else "дополнительный VPN недоступен, через основной"
-                        )
                     elif not warp_active:
                         yt_note = f"основной недоступен, через {secondary_name}"
                     elif primary_foreign:
@@ -9601,6 +10606,8 @@ function FindProxyForURLEx(url, host) {{
 
         def set_system_proxy(self):
             """Configures Windows to use the PAC file, in the hive it actually reads."""
+            if not routing_step_allowed("system_proxy"):
+                return
             try:
                 pac_url = f"http://127.0.0.1:{self.server_port}/nova.pac"
                 written = []
@@ -10245,12 +11252,7 @@ function FindProxyForURLEx(url, host) {{
                 pass
             # Kill by name as fallback
             try:
-                subprocess.run(
-                    ["taskkill", "/F", "/IM", "opera-proxy*"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
+                kill_images_in_dir(("opera-proxy*",), get_bin_dir())
             except:
                 pass
             # Reset all state
@@ -10435,12 +11437,7 @@ function FindProxyForURLEx(url, host) {{
                 # FIX: Force kill any orphan processes of our bundled proxy BEFORE checking the port.
                 # This prevents adopting zombie processes from previous crashes as "external proxies".
                 try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/IM", "opera-proxy*"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                    )
+                    kill_images_in_dir(("opera-proxy*",), get_bin_dir())
                 except:
                     pass
 
@@ -10524,9 +11521,9 @@ function FindProxyForURLEx(url, host) {{
                 # discover из РФ часто отдаёт адреса, на которые не дозвониться.
                 for _published in self._published_endpoints()[:2]:
                     attempts.append(("feed", _published, 6.5, None))
+                attempts.append(("discover", None, 6.5, None))
                 for _api_proxy in api_bootstrap_proxies:
                     attempts.append(("discover-api-proxy", None, 6.5, _api_proxy))
-                attempts.append(("discover", None, 6.5, None))
 
                 for attempt_mode, override_endpoint, ready_timeout, base_proxy in attempts:
                     # "fastest" реально качает данные через каждый выданный эндпоинт и
@@ -10706,12 +11703,7 @@ function FindProxyForURLEx(url, host) {{
             # Failsafe cleanup for orphaned proxy processes.
             if owned_before_stop:
                 try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/IM", "opera-proxy*"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                    )
+                    kill_images_in_dir(("opera-proxy*",), get_bin_dir())
                 except:
                     pass
 
@@ -11891,17 +12883,7 @@ function FindProxyForURLEx(url, host) {{
         except:
             pass
         if os.name == "nt":
-            try:
-                result = subprocess.run(
-                    ["taskkill", "/F", "/IM", "sing-box.exe", "/T"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                    timeout=5,
-                )
-                killed = killed or (result.returncode == 0)
-            except:
-                pass
+            killed = bool(kill_images_in_dir(("sing-box.exe",), get_bin_dir())) or killed
         if killed and log_func:
             with contextlib.suppress(Exception):
                 log_func("[Cleanup] Удалены stale legacy helper-процессы.")
@@ -12263,15 +13245,6 @@ function FindProxyForURLEx(url, host) {{
                     with contextlib.suppress(Exception):
                         normalize_start(os.path.join(get_bin_dir(), "WinDivert64.sys"), self.log_func)
 
-                if state.get("disabled") and not state.get("running"):
-                    with contextlib.suppress(Exception):
-                        subprocess.run(
-                            ["sc", "config", "windivert", "start=", "demand"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
-                            timeout=6,
-                        )
 
                 needs_destructive_repair = bool(
                     state.get("pending_delete")
@@ -14394,20 +15367,19 @@ function FindProxyForURLEx(url, host) {{
         # means any profile of it, in the group's own order; a profile id pins one node.
         "secondary_profile": {"group": "", "profile": ""},
         "routes": {
+            # Every row starts on «Авто» (owner 2026-11-14). A value the user saves is kept as saved:
+            # normalize_routing_settings only fills a missing key from here.
+            # Telegram: the relay picks its own egress per connection, and pinning it to WARP means a
+            # degraded tunnel takes the client down with it instead of moving to Opera or direct.
+            # AI apps on «Авто» never leave directly while a VPN with a non-RU/BY exit exists (D68).
             "browser": "auto",
-            # Auto, not WARP: the relay picks its own egress per connection now,
-            # and pinning Telegram to WARP means a degraded tunnel takes the
-            # client down with it instead of letting it move to Opera or direct.
             "telegram": "auto",
-            "whatsapp": "warp",
-            "discord": "warp",
+            "whatsapp": "auto",
+            "discord": "auto",
             "games": "auto",
-            "obs": "direct",
-            # Spotify (and Studio by Spotify Labs) on the secondary slot: owner, 2026-10-04.
-            "spotify": "opera",
-            # AI apps (Claude, Codex/ChatGPT, OpenCode — desktop and CLI) on the secondary slot:
-            # owner, 2026-10-05.
-            "ai_apps": "opera",
+            "obs": "auto",
+            "spotify": "auto",
+            "ai_apps": "auto",
         },
         "system": {
             "suppress_game_overlay": False,
@@ -14417,6 +15389,11 @@ function FindProxyForURLEx(url, host) {{
             # не трогает уже поднятый транспорт: оно решает только за старт,
             # дальше всё в руках кнопки ПОДКЛЮЧИТЬ.
             "vpn_autoconnect": True,
+            # Что делает индикатор DNS-AI: "auto" - следовать системе (стоит DNS-AI - работаем через него,
+            # нет - системный DNS), "dns_ai" / "system" - явный выбор пользователя, он сильнее auto.
+            "dns_ai_choice": "auto",
+            # Какой вход DNS-AI идёт первым: "auto" (dns -> cf -> ru) | "dns" | "cf" | "ru".
+            "dns_ai_entrance": "auto",
         },
     }
 
@@ -14514,8 +15491,10 @@ function FindProxyForURLEx(url, host) {{
             normalized["secondary"] = nova_vpn_slots.normalize_secondary_block(data.get("secondary"))
             normalized["secondary_profile"] = nova_vpn_slots.normalize_secondary_profile_block(
                 data.get("secondary_profile"))
-            routes = data.get("routes") or {}
+            routes = data.get("routes")
             if isinstance(routes, dict):
+                normalized["routes"].update({k: v for k, v in routes.items()
+                                             if k not in DEFAULT_ROUTING_SETTINGS["routes"]})
                 for route_key in ROUTING_GROUP_KEYS:
                     if route_key in routes:
                         normalized["routes"][route_key] = _normalize_group_route_mode(
@@ -14523,13 +15502,6 @@ function FindProxyForURLEx(url, host) {{
                             routes.get(route_key),
                             normalized["routes"][route_key],
                         )
-                # Installations made before 1.31.2 carry "warp" because that was
-                # the shipped default, not because anyone picked it. Move them
-                # over once — load_routing_settings persists the result, so the
-                # version stops matching and the setting stays the user's own
-                # from then on.
-                if normalized["routes"].get("telegram") == "warp" and _routing_predates_telegram_auto(data.get("version")):
-                    normalized["routes"]["telegram"] = "auto"
             else:
                 normalized["routes"]["browser"] = _browser_mode_from_legacy_pac(data.get("pac"))
                 apps = data.get("apps") or {}
@@ -14546,7 +15518,7 @@ function FindProxyForURLEx(url, host) {{
                                 normalized["routes"][route_key],
                             )
             for alias_key, route_key in ROUTING_GROUP_ALIASES.items():
-                if alias_key in data.get("routes", {}) and route_key in normalized["routes"]:
+                if isinstance(routes, dict) and alias_key in routes and route_key in normalized["routes"]:
                     normalized["routes"][route_key] = _normalize_group_route_mode(
                         route_key,
                         data["routes"].get(alias_key),
@@ -14554,14 +15526,21 @@ function FindProxyForURLEx(url, host) {{
                     )
             system_payload = data.get("system") or {}
             if isinstance(system_payload, dict):
+                normalized["system"].update(system_payload)
                 normalized["system"]["suppress_game_overlay"] = bool(
                     system_payload.get("suppress_game_overlay", normalized["system"]["suppress_game_overlay"])
                 )
-                # Разблокировка ИИ больше не выключается: она работает по умолчанию и
-                # молчит только тогда, когда DNS-AI уже обслуживает машину (D19).
-                normalized["system"]["ai_unlock"] = True
+                normalized["system"]["ai_unlock"] = bool(
+                    system_payload.get("ai_unlock", normalized["system"]["ai_unlock"])
+                )
                 normalized["system"]["vpn_autoconnect"] = bool(
                     system_payload.get("vpn_autoconnect", normalized["system"].get("vpn_autoconnect", True))
+                )
+                normalized["system"]["dns_ai_choice"] = nova_dns_ai.normalize_choice(
+                    system_payload.get("dns_ai_choice")
+                )
+                normalized["system"]["dns_ai_entrance"] = nova_dns_ai.normalize_entrance(
+                    system_payload.get("dns_ai_entrance")
                 )
                 backup = system_payload.get("game_dvr_capture_backup")
                 if isinstance(backup, dict) and isinstance(backup.get("exists"), bool):
@@ -14613,13 +15592,44 @@ function FindProxyForURLEx(url, host) {{
                 log_func(f"[TgRelay] Не удалось применить настройки релея: {exc}")
             return {}
 
+    # load_routing_settings is called ~30 places, several of them per refresh tick of an open window
+    # («Профили» asked twice every 1.5 s through tor_status, «Настройки» before every show). On an HDD
+    # each call was an exists + open + read of a cold file; now an unchanged file costs one stat.
+    # Keyed by (mtime_ns, size); every caller gets its own deep copy, so a caller that edits the dict
+    # before saving it cannot change what the next caller reads.
+    _routing_settings_cache = {"key": None, "value": None}
+    _routing_settings_cache_lock = threading.Lock()
+
+    def _routing_settings_signature():
+        try:
+            st = os.stat(ROUTING_SETTINGS_PATH)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _forget_routing_settings_cache():
+        with _routing_settings_cache_lock:
+            _routing_settings_cache["key"] = None
+            _routing_settings_cache["value"] = None
+
     def load_routing_settings():
+        signature = _routing_settings_signature()
+        if signature is not None:
+            with _routing_settings_cache_lock:
+                if _routing_settings_cache["key"] == signature:
+                    return copy.deepcopy(_routing_settings_cache["value"])
         payload = load_json_robust(ROUTING_SETTINGS_PATH, None)
         if isinstance(payload, dict) and payload:
             normalized = normalize_routing_settings(payload)
             if payload.get("version") != CURRENT_VERSION:
                 with contextlib.suppress(Exception):
                     save_routing_settings(normalized)
+            elif signature is not None:
+                # The stat came before the read: a write in between leaves an older key, which the
+                # next call sees as a change and reads again — never the other way round.
+                with _routing_settings_cache_lock:
+                    _routing_settings_cache["key"] = signature
+                    _routing_settings_cache["value"] = copy.deepcopy(normalized)
             return normalized
         legacy_payload = load_json_robust(LEGACY_ROUTING_SETTINGS_PATH, None)
         if isinstance(legacy_payload, dict) and legacy_payload:
@@ -14631,7 +15641,11 @@ function FindProxyForURLEx(url, host) {{
 
     def save_routing_settings(data):
         payload = normalize_routing_settings(data)
-        save_json_safe(ROUTING_SETTINGS_PATH, payload)
+        _forget_routing_settings_cache()
+        try:
+            save_json_safe(ROUTING_SETTINGS_PATH, payload)
+        finally:
+            _forget_routing_settings_cache()
         # Also write to the legacy root path for backward compatibility
         # with older installations and external tools.
         save_json_safe(LEGACY_ROUTING_SETTINGS_PATH, payload)
@@ -14727,6 +15741,29 @@ function FindProxyForURLEx(url, host) {{
         """{"mode": auto|opera|tor|profile, "opera_region", "tor_entry", "profile_group", "profile"}."""
         payload = settings if isinstance(settings, dict) else load_routing_settings()
         return nova_vpn_slots.secondary_choice(payload)
+
+    def dns_ai_restore_path():
+        return os.path.join(get_base_dir(), "profiles", ".runtime", "dns-ai-restore.json")
+
+    # Личная ссылка ru.dns-ai.ru и кэш адресов CDN лежат рядом с прочими секретами: profiles/.runtime.
+    try:
+        nova_dns_ai.set_runtime_dir(os.path.join(get_base_dir(), "profiles", ".runtime"))
+    except Exception:
+        pass
+
+    def get_dns_ai_effective_choice(settings=None):
+        """"dns_ai" или "system": явный выбор пользователя, иначе - что уже стоит в системе."""
+        payload = settings if isinstance(settings, dict) else load_routing_settings()
+        explicit = (payload.get("system") or {}).get("dns_ai_choice")
+        return nova_dns_ai.effective_choice(explicit, bool(globals().get("_nrpt_state", {}).get("system_dns_ai")))
+
+    def dns_ai_active_for_routing(settings=None):
+        """DNS-AI is the machine's DNS, or the user lit it in the indicator: the one case where an AI
+        app on «Авто» may go direct when no VPN has an exit outside Russia and Belarus."""
+        try:
+            return get_dns_ai_effective_choice(settings) == "dns_ai"
+        except Exception:
+            return False
 
     def get_vpn_autoconnect_enabled(settings=None):
         """Подключаться ли к VPN сразу при запуске Nova.
@@ -15075,6 +16112,14 @@ function FindProxyForURLEx(url, host) {{
         for address in addresses
     )
 
+    def _dns_ai_route_servers():
+        """Адреса, чьи TCP/UDP-потоки пакетный слой ведёт по маршруту DNS-AI (сначала напрямую, VPN - запас): свои
+        адреса сервиса и Cloudflare-адреса cf.dns-ai.ru, куда ходит DoH браузера мимо PAC и системного DNS (G145)."""
+        servers = set(NOVA_DNS_AI_SERVERS)
+        with contextlib.suppress(Exception):
+            servers.update(nova_dns_ai.entrance_route_addresses())
+        return sorted(servers)
+
     # Список имён - тот, что разблокирует сервис; он задан владельцем целиком, а
     # не собран здесь по замерам. Формы с ведущей точкой не используются: сервис
     # перечисляет хосты поимённо (ab/api/webrtc/ws.chatgpt.com, www.claude.ai),
@@ -15212,6 +16257,11 @@ function FindProxyForURLEx(url, host) {{
         mode = dns_ai_system_mode()
         _nrpt_state["dns_ai_mode"] = mode
         _nrpt_state["system_dns_ai"] = bool(mode)
+        route_state = os.path.join(get_base_dir(), "temp", "dns-ai-route.json")
+        runtime = globals().get("vpn_slots_runtime")
+        routes = runtime.dns_ai_route_snapshot() if runtime is not None else {}
+        save_json_safe(route_state, {"active": bool(mode), "servers": _dns_ai_route_servers(),
+                                     "owner_pid": os.getpid(), "updated": time.time(), **routes})
         return mode
 
     def _nrpt_existing_rules(log_func=None):
@@ -15287,6 +16337,8 @@ function FindProxyForURLEx(url, host) {{
         на обычный UDP к запасному резолверу, то есть сделал бы хуже, чем без
         правил. NOVA_NRPT_FORCE=1 ставит их всё равно.
         """
+        if not routing_step_allowed("nrpt"):
+            return
         with _nrpt_setup_lock:
             try:
                 dns_ai_mode = _remember_dns_ai_mode()
@@ -15773,71 +16825,26 @@ function FindProxyForURLEx(url, host) {{
             return "light" if val == 1 else "dark"
         except: return "light"
 
-    SYSTEM_THEME = detect_system_theme()
-
-    COLOR_BLUEBERRY_YOGURT = "#DCD0FF"
-    COLOR_BG = "#F0F0F0"
-    MAIN_COLOR_TEXT_NORMAL = "#13A10E"
-    MAIN_COLOR_TEXT_WARNING = "#FFA500"
-    MAIN_COLOR_TEXT_ERROR = "#FFA500"
-    MAIN_COLOR_TEXT_INFO = "#AAAAAA"
-    MAIN_COLOR_TEXT_FAIL = "#FF4444"
+    APPEARANCE_FILE = os.path.join(get_base_dir(), "appearance.json")
+    APPEARANCE = nova_appearance.startup_preferences(APPEARANCE_FILE)
+    SYSTEM_THEME = "dark"
+    SETTINGS_THEME = nova_appearance.settings_theme(APPEARANCE["theme"])
+    LOG_THEME = nova_appearance.log_theme(APPEARANCE["theme"])
+    COLOR_BLUEBERRY_YOGURT = SETTINGS_THEME["accent"]
+    COLOR_BG = SETTINGS_THEME["bg"]
+    MAIN_COLOR_TEXT_NORMAL = SETTINGS_THEME["accent"]
+    MAIN_COLOR_TEXT_WARNING = "#F0B86A"
+    MAIN_COLOR_TEXT_ERROR = "#F0B86A"
+    MAIN_COLOR_TEXT_INFO = SETTINGS_THEME["muted"]
+    MAIN_COLOR_TEXT_FAIL = "#FF737E"
     COLOR_TEXT_NORMAL = MAIN_COLOR_TEXT_NORMAL
     COLOR_TEXT_WARNING = MAIN_COLOR_TEXT_WARNING
     COLOR_TEXT_ERROR = MAIN_COLOR_TEXT_ERROR
     COLOR_TEXT_FAIL = MAIN_COLOR_TEXT_FAIL
-    if SYSTEM_THEME == "dark":
-        LOG_THEME = {
-            "bg": "#000000",
-            "panel": "#000000",
-            "text": "#B8F5C2",
-            "button": "#000000",
-            "button_hover": "#1E1B3A",
-            "button_fg": COLOR_BLUEBERRY_YOGURT,
-            "button_hover_fg": "#FFFFFF",
-            "grip": "#2F4A36",
-        }
-        LOG_COLOR_TEXT_NORMAL = "#47E05F"
-        LOG_COLOR_TEXT_ERROR = "#E4C05B"
-        LOG_COLOR_TEXT_INFO = "#C5DFCC"
-        LOG_COLOR_TEXT_FAIL = "#FF6B6B"
-        SETTINGS_THEME = {
-            "bg": "#0B1410",
-            "panel": "#111B15",
-            "border": "#22402B",
-            "text": "#E5F7E8",
-            "muted": "#93AD98",
-            "pill_on_bg": "#12381D",
-            "pill_on_fg": "#D9FFE1",
-            "pill_off_bg": "#1A241D",
-            "pill_off_fg": "#8DA38F",
-        }
-    else:
-        LOG_THEME = {
-            "bg": "#000000",
-            "panel": "#000000",
-            "text": "#0E5F21",
-            "button": "#000000",
-            "button_hover": "#1E1B3A",
-            "button_fg": COLOR_BLUEBERRY_YOGURT,
-            "button_hover_fg": "#FFFFFF",
-            "grip": "#82A28A",
-        }
-        LOG_COLOR_TEXT_NORMAL = "#47E05F"
-        LOG_COLOR_TEXT_ERROR = "#E4C05B"
-        LOG_COLOR_TEXT_INFO = "#C5DFCC"
-        LOG_COLOR_TEXT_FAIL = "#FF6B6B"
-        SETTINGS_THEME = {
-            "bg": "#F4F8F5",
-            "panel": "#FFFFFF",
-            "border": "#C8D8CB",
-            "text": "#183120",
-            "muted": "#667B6B",
-            "pill_on_bg": "#D6F0DA",
-            "pill_on_fg": "#145328",
-            "pill_off_bg": "#E8EFEB",
-            "pill_off_fg": "#6A7C6E",
-        }
+    LOG_COLOR_TEXT_NORMAL = SETTINGS_THEME["accent"]
+    LOG_COLOR_TEXT_ERROR = MAIN_COLOR_TEXT_ERROR
+    LOG_COLOR_TEXT_INFO = SETTINGS_THEME["value"]
+    LOG_COLOR_TEXT_FAIL = MAIN_COLOR_TEXT_FAIL
 
     log_window = None
     log_text_widget = None
@@ -15845,7 +16852,6 @@ function FindProxyForURLEx(url, host) {{
     # log_window.state() call: it is read from the <Configure> handler, which fires
     # for every pixel of a main-window drag.
     log_window_shown = False
-    _log_align_bound = False
     auto_scroll_enabled = True
     app_mutex = None
     early_log_buffer = []  # Buffer for logs before log_window is created
@@ -16154,6 +17160,22 @@ function FindProxyForURLEx(url, host) {{
         if str(service_name).lower() == "youtube":
             return sanitize_youtube_strategy_args(args)
         return [a for a in args if isinstance(a, str)] if isinstance(args, list) else args
+
+    # A service whose default strategy the owner chose by hand. The checker scores every pool entry with its
+    # own probes and promoted a 3/16 split2 over Flowseal ALT11 on the first start after the change, undoing
+    # the owner's decision within a minute (G102 again). A pinned entry stays the active strategy while it is
+    # in the pool; browser Auto still falls back to the VPN for a host the strategy does not open.
+    PINNED_SERVICE_STRATEGIES = {"youtube": "youtube_ALT11"}
+
+    def pinned_service_strategy(service_name, pool):
+        name = PINNED_SERVICE_STRATEGIES.get(str(service_name).lower())
+        if not name or not _env_bool_global("NOVA_YOUTUBE_PIN", True):
+            return None
+        for entry in pool or ():
+            if (isinstance(entry, dict) and entry.get("name") == name
+                    and isinstance(entry.get("args"), list) and entry["args"]):
+                return entry
+        return None
 
     def normalize_service_strategy_entry(service_name, strategy):
         if not isinstance(strategy, dict):
@@ -16482,16 +17504,9 @@ function FindProxyForURLEx(url, host) {{
 
     class ModernScrollbar(tk.Canvas):
         def __init__(self, master, command=None, **kwargs):
-            # Цвета скроллбара в зависимости от темы Windows
-            if SYSTEM_THEME == "dark":
-                self.bg_color = LOG_THEME["bg"]
-                self.thumb_color = "#2D5A37"
-                self.hover_color = "#418050"
-            else:
-                self.bg_color = LOG_THEME["bg"]
-                self.thumb_color = "#9CC8A5"
-                self.hover_color = "#79B487"
-            
+            self.bg_color = LOG_THEME["bg"]
+            self.thumb_color = SETTINGS_THEME["border"]
+            self.hover_color = SETTINGS_THEME["accent"]
             super().__init__(master, bg=self.bg_color, width=18, highlightthickness=0, cursor="sb_v_double_arrow", **kwargs)
             self.command = command
             self.y_lo = 0.0
@@ -16584,7 +17599,8 @@ function FindProxyForURLEx(url, host) {{
         except:
             return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
 
-    def calc_log_window_pos(mx, my, mw, mh, log_w, log_h, mon_left, mon_right, current_side=None):
+    def calc_log_window_pos(mx, my, mw, mh, log_w, log_h, mon_left, mon_right, current_side=None,
+                            mon_top=None, mon_bottom=None):
         """Рассчитывает позицию окна логов (справа или слева) с гистерезисом."""
         # Calculate potential availability
         right_x = mx + mw
@@ -16613,19 +17629,31 @@ function FindProxyForURLEx(url, host) {{
         # Final Assign
         if side == "right": new_x = right_x
         else: new_x = left_x
-        
+
+        if not right_ok and not left_ok:
+            # Neither side has room: keep the window on the monitor and overlap the main window as little
+            # as possible, on the side that hides less of it (the current side wins a tie).
+            cand_right = max(mon_left, min(right_x, mon_right - log_w))
+            cand_left = max(mon_left, min(left_x, mon_right - log_w))
+            def _overlap(x):
+                return max(0, min(x + log_w, mx + mw) - max(x, mx))
+            if _overlap(cand_left) < _overlap(cand_right) or (
+                    _overlap(cand_left) == _overlap(cand_right) and current_side == "left"):
+                side, new_x = "left", cand_left
+            else:
+                side, new_x = "right", cand_right
+
         new_y = my # Верхняя граница совпадает
+        if mon_top is not None and mon_bottom is not None:
+            new_y = max(mon_top, min(my, mon_bottom - log_h))
         return new_x, new_y, side
 
     def align_log_window_to_main(event=None, forced_main_geom=None, cached_mon_bounds=None):
         global cached_log_size
         if not log_window or not root: return
         if event and event.widget != root: return
-        # Event-driven calls only matter while the window is visible. A hidden log
-        # window was being re-measured and re-positioned for every <Configure> of the
-        # main window — i.e. on every pixel of a drag — for nothing. Explicit calls
-        # (event is None) still run: show_log_window() needs them.
-        if event is not None and not log_window_shown: return
+        # Called when the window opens, never from a <Configure> of the main window (see where the
+        # log window is created): the position is computed once, not while the main window is dragged.
 
         try:
             # Получаем геометрию основного окна
@@ -16652,7 +17680,8 @@ function FindProxyForURLEx(url, host) {{
 
             # Расчет
             cur_side = getattr(log_window, "current_side", None)
-            new_x, new_y, side = calc_log_window_pos(mx, my, mw, mh, lw, lh, mon_left, mon_right, cur_side)
+            new_x, new_y, side = calc_log_window_pos(mx, my, mw, mh, lw, lh, mon_left, mon_right, cur_side,
+                                                     mon_top=mon_top, mon_bottom=mon_bottom)
             log_window.current_side = side # Save state
             
             # Применение
@@ -16893,7 +17922,7 @@ function FindProxyForURLEx(url, host) {{
             except: pass
             
         log_window.withdraw() # Скрываем сразу после создания, чтобы избежать белого мерцания
-        log_window.title("Лог событий")
+        log_window.title("Журнал Nova")
         try:
             apply_window_icon(log_window)
         except: pass
@@ -16939,15 +17968,9 @@ function FindProxyForURLEx(url, host) {{
                     # save_window_state(log_size=geom) # Оптимизация: сохраняем только при выходе
 
         log_window.bind('<Configure>', save_log_size)
-        # add="+" is load-bearing: a plain root.bind() replaces every other handler
-        # for that sequence on root, and two exist by the time the log window is first
-        # created — the main-window geometry save and the routing-settings alignment.
-        # Opening the log used to silently unbind both. The flag keeps a re-created
-        # window from stacking duplicate handlers.
-        global _log_align_bound
-        if not _log_align_bound:
-            root.bind('<Configure>', align_log_window_to_main, add="+")
-            _log_align_bound = True
+        # The side window is placed once, when it opens (align_log_window_to_main() above). It is not
+        # re-placed on every <Configure> of the main window: that re-measured and re-positioned it, and
+        # flipped its side near a screen edge, on every pixel of a drag, and the main window jittered.
         
         # === НОВОЕ: Кнопка Telegram внизу (добавляем ПЕРЕД контентом) ===
         bottom_frame = tk.Frame(log_window, bg=LOG_THEME["panel"], height=21)  # 150% от высоты строки
@@ -17066,43 +18089,6 @@ function FindProxyForURLEx(url, host) {{
         sizegrip.place(relx=1.0, rely=1.0, anchor="se", x=0, y=0) 
         log_window.sizegrip = sizegrip # Save reference
         
-        def open_website():
-            """Открывает официальный сайт Nova"""
-            try:
-                import webbrowser
-                webbrowser.open("https://nova-app.eu/")
-            except Exception as e:
-                print(f"[Log] Ошибка открытия сайта: {e}")
-
-        def open_telegram_chat():
-            """Открывает чат Telegram"""
-            try:
-                import webbrowser
-                webbrowser.open("https://t.me/nova_txt")
-            except Exception as e:
-                print(f"[Log] Ошибка открытия ссылки: {e}")
-        
-        # Кнопка-текст "Перейти в чат"
-        chat_button = tk.Label(bottom_frame, text="Telegram чат ↗", fg=LOG_THEME["button_fg"], bg=LOG_THEME["panel"], 
-                              font=("Segoe UI", 11, "bold"), cursor="hand2", padx=10, pady=2)
-        chat_button.pack(side=tk.RIGHT, padx=(5, 10), pady=2)
-        chat_button.bind("<Button-1>", lambda e: open_telegram_chat())
-        chat_button.bind("<Enter>", lambda e: chat_button.config(fg=LOG_THEME["button_hover_fg"], bg=LOG_THEME["button_hover"]))
-        chat_button.bind("<Leave>", lambda e: chat_button.config(fg=LOG_THEME["button_fg"], bg=LOG_THEME["panel"]))
-
-        # Тонкий вертикальный разделитель
-        separator = tk.Frame(bottom_frame, width=1, height=14, bg=LOG_THEME["grip"])
-        separator.pack(side=tk.RIGHT, padx=5, pady=6)
-
-        # Кнопка-текст "Перейти на сайт"
-        site_button = tk.Label(bottom_frame, text="Сайт ↗", fg=LOG_THEME["button_fg"], bg=LOG_THEME["panel"], 
-                              font=("Segoe UI", 11, "bold"), cursor="hand2", padx=10, pady=2)
-        site_button.pack(side=tk.RIGHT, padx=(10, 5), pady=2)
-        site_button.bind("<Button-1>", lambda e: open_website())
-        site_button.bind("<Enter>", lambda e: site_button.config(fg=LOG_THEME["button_hover_fg"], bg=LOG_THEME["button_hover"]))
-        site_button.bind("<Leave>", lambda e: site_button.config(fg=LOG_THEME["button_fg"], bg=LOG_THEME["panel"]))
-
-
         # Используем Frame для компоновки текста и кастомного скроллбара
         content_frame = tk.Frame(log_window, bg=LOG_THEME["bg"])
         content_frame.pack(fill=tk.BOTH, expand=True)
@@ -17111,7 +18097,7 @@ function FindProxyForURLEx(url, host) {{
         log_text_widget = tk.Text(
             content_frame,
             wrap=tk.WORD,
-            font=("Consolas", 11),
+            font=nova_appearance.font_roles(APPEARANCE["theme"])["mono"],
             bg=LOG_THEME["bg"],
             fg=LOG_THEME["text"],
             insertbackground=LOG_THEME["text"],
@@ -17241,8 +18227,7 @@ function FindProxyForURLEx(url, host) {{
         log_window_shown = True
         align_log_window_to_main()
 
-        log_window.deiconify()
-        log_window.lift()
+        nova_desktop_ui.reveal_window(log_window)
         log_window.attributes('-topmost', False)
         try:
             settings_ref = globals().get("routing_settings_window_ref", {})
@@ -17276,14 +18261,14 @@ function FindProxyForURLEx(url, host) {{
             except: pass
         root.after(10, apply_theme)
         
-        btn_logs.config(text="Скрыть лог")
+        btn_logs.config(text="Журнал")
 
 
     def hide_log_window():
         global log_window_shown
         log_window_shown = False
         if log_window: log_window.withdraw()
-        btn_logs.config(text="Показать лог")
+        btn_logs.config(text="Журнал")
 
     def toggle_log_window():
         ensure_log_window_created()
@@ -17417,7 +18402,7 @@ function FindProxyForURLEx(url, host) {{
         try: sys.__stdout__.write(message + '\n')
         except: pass
         if root:
-            root.after(0, lambda m=message: _safe_log_insert(m))
+            _safe_log_insert(message)
 
     def _build_log_entry(string):
         """Filter, tag and mask one raw line. None means the line is dropped."""
@@ -17471,21 +18456,19 @@ function FindProxyForURLEx(url, host) {{
             log_text_widget.configure(state=tk.DISABLED)
         except: pass
 
-    def _safe_log_insert(string):
-        global early_log_buffer
-        entry = _build_log_entry(string)
-        if entry is None:
-            return
-        text, tag = entry
+    ui_log_pump = nova_desktop_ui.UiLogPump()
 
+    def _deliver_log_rows(rows):
         if log_window and tk.Toplevel.winfo_exists(log_window):
-            _insert_log_batch([(time.strftime("%H:%M:%S"), text, tag)])
+            _insert_log_batch(rows)
         else:
-            # Buffer until log_window exists. Stamped here rather than at flush
-            # time: flushing used to stamp every buffered line with the moment the
-            # window opened, collapsing the whole startup history onto one second.
-            if len(early_log_buffer) < 500:
-                early_log_buffer.append((time.strftime("%H:%M:%S"), text, tag))
+            early_log_buffer.extend(rows[:max(0, 500 - len(early_log_buffer))])
+
+    def _safe_log_insert(string):
+        entry = _build_log_entry(string)
+        if entry is not None:
+            text, tag = entry
+            ui_log_pump.put((time.strftime("%H:%M:%S"), text, tag))
 
     class RedirectText(object):
         def write(self, string):
@@ -17494,11 +18477,8 @@ function FindProxyForURLEx(url, host) {{
                     _session_console_log_write(_session_console_log_lines(string))
             except:
                 pass
-            try:
-                if root:
-                    root.after(0, lambda: self._safe_write(string))
-            except (NameError, AttributeError):
-                pass # Root not created yet
+            if globals().get("root") is not None:
+                self._safe_write(string)
 
         def _safe_write(self, string):
             if should_ignore(string): return
@@ -17507,14 +18487,7 @@ function FindProxyForURLEx(url, host) {{
             text, tag = entry
             if "could not read" in text.lower():
                 tag = "error"
-            if log_window and tk.Toplevel.winfo_exists(log_window):
-                # Through _insert_log_batch, not a bare insert: this path used to
-                # write straight into the widget without touching its state, and
-                # _safe_log_insert leaves it DISABLED — so from the first log_print()
-                # onwards every print()/safe_trace() line was silently rejected by Tk
-                # and never appeared in the window. The console log file kept them,
-                # which is why the loss was invisible.
-                _insert_log_batch([(time.strftime("%H:%M:%S"), text, tag)])
+            ui_log_pump.put((time.strftime("%H:%M:%S"), text, tag))
 
         def flush(self): pass
     
@@ -17849,12 +18822,16 @@ function FindProxyForURLEx(url, host) {{
                 name = str(adapter.get("Name", "")).lower()
                 desc = str(adapter.get("InterfaceDescription", "")).lower()
                 combined = name + " " + desc
-                if any(ex in combined for ex in exclusions):
+                # The Amnezia VPN *app* names its adapter «AmneziaVPN»; Nova's own AWG runs in
+                # userspace and never creates an adapter, so this one is always foreign.
+                amnezia_app = "amneziavpn" in name.replace(" ", "")
+                if not amnezia_app and any(ex in combined for ex in exclusions):
                     continue
                 if _is_nova_managed_adapter(combined, own_warp_active):
                     continue
                 if any(k in combined for k in keywords):
                     try:
+                        globals()["_last_vpn_detect_name"] = str(adapter.get("Name", "")).strip()
                         globals()["_last_vpn_detect_reason"] = combined.strip()
                     except:
                         pass
@@ -17903,7 +18880,11 @@ function FindProxyForURLEx(url, host) {{
                         pass
 
                     if root:
-                        root.after(0, lambda: (status_label.config(text="ПАУЗА (VPN)", fg=COLOR_TEXT_ERROR), btn_toggle.config(state=tk.DISABLED)))
+                        _adapter_name = str(globals().get("_last_vpn_detect_name", "") or "").strip() or "VPN"
+                        _notice = (f"Обнаружен активный адаптер VPN: {_adapter_name}\n"
+                                   "Отключите его перед подключением Nova")
+                        root.after(0, lambda: (status_label.config(text="ПАУЗА (VPN)", fg=COLOR_TEXT_ERROR),
+                                               btn_toggle.config(state=tk.DISABLED), btn_toggle.set_notice(_notice)))
 
                 elif not vpn_is_currently_active and is_vpn_active:
                     log_func("[VPN Detector] VPN отключен. Возобновление работы...")
@@ -17919,6 +18900,7 @@ function FindProxyForURLEx(url, host) {{
                         pass
 
                     def restore_ui():
+                        btn_toggle.set_notice(None)
                         btn_toggle.config(state=tk.NORMAL)
                         if not was_service_active_before_vpn:
                             status_label.config(text="ГОТОВ К ЗАПУСКУ", fg="#cccccc")
@@ -18014,22 +18996,72 @@ function FindProxyForURLEx(url, host) {{
     BACKGROUND_RATE_LIMITER = RateLimiter(32)
         
     # ================= TRAY LOGIC =================
-    TRAY_ICON = None
-    
-    def on_tray_open(icon, item):
+    # One pystray icon lives for the whole session and is only shown while the window is hidden.
+    # Creating/stopping an icon per minimize leaked ghost icons and lost the icon whenever the window
+    # came back by any path other than the tray menu; Map on the main window now hides it everywhere.
+    globals().setdefault("TRAY_ICON", None)
+    TRAY_LOCK = threading.Lock()
+    # wanted: the window is hidden, the icon should be up. ready: pystray's message loop is running
+    # (its window handles exist only from then on, so visible must not be touched before).
+    TRAY_STATE = {"wanted": False, "ready": False}
+
+    def _tray_setup(icon):
+        with TRAY_LOCK:
+            TRAY_STATE["ready"] = True
+            icon.visible = TRAY_STATE["wanted"]
+
+    def tray_show():
+        """Make the tray icon visible (creating it once). Main thread; True when it is on screen."""
+        global TRAY_ICON
+        if not TRAY_SUPPORT:
+            return False
         try:
+            with TRAY_LOCK:
+                TRAY_STATE["wanted"] = True
+                icon = TRAY_ICON
+                if icon is not None and TRAY_STATE["ready"] and not getattr(icon, "_running", False):
+                    icon = TRAY_ICON = None  # its message loop died: build a new one
+                if icon is None:
+                    TRAY_STATE["ready"] = False
+                    image = nova_desktop_ui.app_icon(64, SETTINGS_THEME["accent"])
+                    menu = (pystray.MenuItem('Открыть', on_tray_open, default=True),
+                            pystray.MenuItem('Выход', on_tray_quit))
+                    icon = TRAY_ICON = pystray.Icon("Nova", image, "Nova", menu)
+                    icon.run_detached(_tray_setup)
+                elif TRAY_STATE["ready"]:
+                    icon.visible = False  # drop and re-add: re-registers a lost shell entry
+                    icon.visible = True
+            return True
+        except Exception as e:
+            safe_trace(f"Tray Error: {e}")
+            return False
+
+    def tray_hide():
+        try:
+            with TRAY_LOCK:
+                TRAY_STATE["wanted"] = False
+                icon = globals().get("TRAY_ICON")
+                if icon is not None and TRAY_STATE["ready"]:
+                    icon.visible = False
+        except Exception as e:
+            safe_trace(f"Tray hide error: {e}")
+
+    def restore_main_window():
+        try:
+            tray_hide()
             root.deiconify()
             root.state('normal')
             root.lift()
             root.attributes('-topmost', True)
             root.after(50, lambda: root.attributes('-topmost', False))
-            icon.stop()
-        except: pass
+        except Exception as e:
+            safe_trace(f"Tray restore error: {e}")
+
+    def on_tray_open(icon, item):
+        try: root.after(0, restore_main_window)   # pystray calls this on its own thread
+        except Exception: pass
 
     def on_tray_quit(icon, item):
-        try:
-            icon.stop()
-        except: pass
         try:
             # Route through on_closing() (main thread, via after()) instead of
             # os._exit(0) here directly: a bare exit skipped restore_system_proxy(),
@@ -18038,35 +19070,15 @@ function FindProxyForURLEx(url, host) {{
         except:
             os._exit(0)
 
-    def init_tray_icon():
-        global TRAY_ICON
-        try:
-            image = _load_embedded_pil_image("icon")
-            if image is None:
-                image_path = get_internal_path("icon.ico")
-                if os.path.exists(image_path):
-                    image = Image.open(image_path)
-            if image is None:
-                image = Image.new('RGB', (64, 64), color = (73, 109, 137))
-
-            menu = (pystray.MenuItem('Открыть', on_tray_open, default=True), pystray.MenuItem('Выход', on_tray_quit))
-            TRAY_ICON = pystray.Icon("name", image, "Nova", menu)
-            TRAY_ICON.run()
-        except Exception as e:
-            safe_trace(f"Tray Error: {e}")
-            # Restore window if tray fails
-            root.after(0, lambda: root.deiconify())
-
     def minimize_to_tray(event=None):
         # Only minimize if state is 'iconic' (minimized) and we are not already shutting down
-        if root.state() == 'iconic':
+        if root.state() == 'iconic' and not globals().get("is_closing"):
             try:
-                if TRAY_SUPPORT:
-                   root.withdraw() # Hide window
-                   threading.Thread(target=init_tray_icon, daemon=True).start()
-                else:
-                   pass # Standard minimize behavior (do nothing special)
-            except: pass
+                # Hide the window only once the icon is up: otherwise Nova would vanish with no way back.
+                if tray_show():
+                    root.withdraw()
+            except Exception as e:
+                safe_trace(f"Tray minimize error: {e}")
 
     # Bind minimize event
     # <Unmap> is triggered when window is minimized OR hidden. We need to distinguish.
@@ -19245,6 +20257,48 @@ function FindProxyForURLEx(url, host) {{
                      if log_func: log_func(f"[Sorter] Ошибка сортировки {svc}: {e}")
     
     STANDBY_LOG_TIMERS = {} # ThreadId -> timestamp
+
+    _rust_general_owned = [os.environ.get("NOVA_RUST_GENERAL", "1") != "0"]
+
+    def rust_general_probe_worker(log_func):
+        """Launch/lease only; probing, budgets and statistics belong to Rust."""
+        if os.environ.get("NOVA_RUST_GENERAL", "1") == "0":
+            return
+        engines = [os.path.join(get_bin_dir(), name) for name in
+                   ("nova-general-probe.exe", "nova-engine.exe")]
+        engines = [engine for engine in engines if os.path.isfile(engine)]
+        if not engines:
+            raise RuntimeError("Rust general checker executable is missing")
+        engine = max(engines, key=os.path.getmtime)
+        native = subprocess.Popen(
+            [engine, "general-background", "--root", get_base_dir(),
+             "--bin-dir", get_bin_dir(), "--parent", str(os.getpid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        run_id = SERVICE_RUN_ID
+        try:
+            line = native.stdout.readline().decode("utf-8", errors="replace")
+            try:
+                ready = json.loads(line)
+            except ValueError as error:
+                raise RuntimeError(f"Rust general checker not ready: {line.strip() or 'no handshake'}") from error
+            if not (ready.get("ready") and ready.get("protocol") == 1
+                    and ready.get("max_candidates") == 12):
+                raise RuntimeError("Rust general checker protocol mismatch")
+            _rust_general_owned[0] = True
+            log_func("[Check] general передан Rust: до 12 кандидатов, без массового старта.")
+            while not is_closing and SERVICE_RUN_ID == run_id and native.poll() is None:
+                time.sleep(0.25)
+            if native.poll() is None:
+                native.terminate()
+            code = native.wait(timeout=3)
+            if code and not is_closing and SERVICE_RUN_ID == run_id:
+                detail = native.stdout.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Rust general checker exited with code {code}: {detail[-2000:]}")
+        finally:
+            if native.poll() is None:
+                native.kill()
+                native.wait(timeout=3)
 
     def advanced_strategy_checker_worker(log_func):
         global is_closing, is_scanning, restart_requested_event, is_service_active, last_strategy_check_time
@@ -20982,7 +22036,8 @@ function FindProxyForURLEx(url, host) {{
 
                 # --- Запуск фонового прогрева DNS (сразу) ---
                 warmup_file = os.path.join(base_dir, "temp", "dns_warmup.txt")
-                threading.Thread(target=resolve_domains_to_ips, args=(domains, warmup_file), daemon=True).start()
+                if not _rust_general_owned[0]:
+                    threading.Thread(target=resolve_domains_to_ips, args=(domains, warmup_file), daemon=True).start()
 
                 # === НОВОЕ: Проверка - нужно ли пропустить основную проверку и перейти к эволюции ===
                 skip_main_check = (
@@ -21085,68 +22140,72 @@ function FindProxyForURLEx(url, host) {{
 
 
                 
-                # === ПОДГОТОВКА ДОМЕНОВ (Всегда, т.к. нужны для Эволюции) ===
-                # 2. Получаем HOT домены (0-50 шт)
-                all_hot = get_hot_domains(max_count=100)
-                clean_hot_domains = []
-                seen_roots = set() # Для дедупликации по корневому домену
-                for d in all_hot:
-                    if len(clean_hot_domains) >= 50: break
-                    if not is_service_domain(d):
-                        root_d = get_registered_domain(d)
-                        if root_d not in seen_roots:
-                            clean_hot_domains.append(d)
-                            seen_roots.add(root_d)
+                domains_for_general = []
+                general_controls = []
+                alive_hot, alive_cold = [], []
+                if not _rust_general_owned[0]:
+                    # === ПОДГОТОВКА ДОМЕНОВ (Всегда, т.к. нужны для Эволюции) ===
+                    # 2. Получаем HOT домены (0-50 шт)
+                    all_hot = get_hot_domains(max_count=100)
+                    clean_hot_domains = []
+                    seen_roots = set() # Для дедупликации по корневому домену
+                    for d in all_hot:
+                        if len(clean_hot_domains) >= 50: break
+                        if not is_service_domain(d):
+                            root_d = get_registered_domain(d)
+                            if root_d not in seen_roots:
+                                clean_hot_domains.append(d)
+                                seen_roots.add(root_d)
                 
-                # log_func(f"[Check] Проверка {len(clean_hot_domains)} посещаемых доменов...")
-                alive_hot = filter_alive_domains(clean_hot_domains, 50)
+                    # log_func(f"[Check] Проверка {len(clean_hot_domains)} посещаемых доменов...")
+                    alive_hot = filter_alive_domains(clean_hot_domains, 50)
 
-                # === НОВОЕ: Проверка прямой доступности для HOT доменов ===
-                truly_blocked_hot = []
-                direct_ok_hot = []
-                for d in alive_hot:
-                    if is_closing: break
-                    port = 0
-                    try: port = audit_ports_queue.get(timeout=1)
-                    except: pass
-                    try:
-                        status, _ = detect_throttled_load(d, port)
-                        if status == "ok":
-                            direct_ok_hot.append(d)  # Доступен напрямую: в контрольную панель
-                        else:
-                            truly_blocked_hot.append(d)
-                    finally:
-                        if port > 0: audit_ports_queue.put(port)
+                    # === НОВОЕ: Проверка прямой доступности для HOT доменов ===
+                    truly_blocked_hot = []
+                    direct_ok_hot = []
+                    for d in alive_hot:
+                        if is_closing: break
+                        port = 0
+                        try: port = audit_ports_queue.get(timeout=1)
+                        except: pass
+                        try:
+                            status, _ = detect_throttled_load(d, port)
+                            if status == "ok":
+                                direct_ok_hot.append(d)  # Доступен напрямую: в контрольную панель
+                            else:
+                                truly_blocked_hot.append(d)
+                        finally:
+                            if port > 0: audit_ports_queue.put(port)
                 
-                alive_hot = truly_blocked_hot
+                    alive_hot = truly_blocked_hot
                 
-                # 3. Добираем из RKN до 100
-                needed = 100 - len(alive_hot)
-                alive_cold = []
+                    # 3. Добираем из RKN до 100
+                    needed = 100 - len(alive_hot)
+                    alive_cold = []
                 
-                if needed > 0:
-                    excluded_for_cold = service_domains.union(set(alive_hot))
-                    # Берем с запасом (3x), чтобы найти живые
-                    cold_candidates = get_cold_domains(rkn_path, excluded_for_cold, max_count=needed*3)
+                    if needed > 0:
+                        excluded_for_cold = service_domains.union(set(alive_hot))
+                        # Берем с запасом (3x), чтобы найти живые
+                        cold_candidates = get_cold_domains(rkn_path, excluded_for_cold, max_count=needed*3)
                     
-                    if cold_candidates:
-                        # log_func(f"[Check] Добираем {needed} доменов из RKN (проверка {len(cold_candidates)} кандидатов)...")
-                        alive_cold = filter_alive_domains(cold_candidates, needed)
+                        if cold_candidates:
+                            # log_func(f"[Check] Добираем {needed} доменов из RKN (проверка {len(cold_candidates)} кандидатов)...")
+                            alive_cold = filter_alive_domains(cold_candidates, needed)
                 
-                domains_for_general = alive_hot + alive_cold
-                # Контрольная панель: general применяется ко всем сайтам вне списков,
-                # поэтому стратегия, ломающая рабочие сайты, должна терять очки.
-                general_controls = [
-                    c for c in strategy_control_domains(direct_ok_hot)
-                    if c not in domains_for_general and not is_service_domain(c)
-                ]
-                domains_for_general = domains_for_general + general_controls
+                    domains_for_general = alive_hot + alive_cold
+                    # Контрольная панель: general применяется ко всем сайтам вне списков,
+                    # поэтому стратегия, ломающая рабочие сайты, должна терять очки.
+                    general_controls = [
+                        c for c in strategy_control_domains(direct_ok_hot)
+                        if c not in domains_for_general and not is_service_domain(c)
+                    ]
+                    domains_for_general = domains_for_general + general_controls
                 
-                if not skip_main_check:
-                     log_func(f"[Check] Тестирование на {len(alive_hot)} заблокированных доменах из истории посещений, {len(alive_cold)} доменов из списка rkn и {len(general_controls)} контрольных (не должны ломаться)")
-                elif state.get("evolution_stage", 0) > 0 and not state.get("completed", False):
-                     # Log ONLY if we are actually resuming an incomplete session
-                     log_func(f"[Check] Основная проверка уже завершена. Переход к эволюции (Domains: {len(domains_for_general)})...")
+                    if not skip_main_check:
+                         log_func(f"[Check] Тестирование на {len(alive_hot)} заблокированных доменах из истории посещений, {len(alive_cold)} доменов из списка rkn и {len(general_controls)} контрольных (не должны ломаться)")
+                    elif state.get("evolution_stage", 0) > 0 and not state.get("completed", False):
+                         # Log ONLY if we are actually resuming an incomplete session
+                         log_func(f"[Check] Основная проверка уже завершена. Переход к эволюции (Domains: {len(domains_for_general)})...")
                 
                 current_strategies_data = {}
                 try:
@@ -21159,7 +22218,7 @@ function FindProxyForURLEx(url, host) {{
                 # FIX: Always add general tasks if check is running. 
                 # Resume logic (filtering against completed_tasks) will handle what's already done.
                 # Do NOT block based on 'general_score > 0' because that stops testing after finding just one.
-                if not skip_main_check:
+                if not skip_main_check and not _rust_general_owned[0]:
                     general_args = []
                     try:
                         with open(strat_path, "r", encoding="utf-8") as f:
@@ -21481,6 +22540,8 @@ function FindProxyForURLEx(url, host) {{
                                     break
                                 
                                 svc, strat, doms, path = task
+                                if _rust_general_owned[0] and svc == 'general':
+                                    continue
                                 
                                 # FIX: skip if perfect score was achieved for this service
                                 if svc in perfect_services:
@@ -21551,6 +22612,9 @@ function FindProxyForURLEx(url, host) {{
                                 task_info = active_futures.pop(fut)
                                 task, line_id = task_info
                                 svc, strat, doms, path = task
+                                if _rust_general_owned[0] and svc == 'general':
+                                    progress_manager.update_line(line_id, '[Check] general передан Rust', is_final=True)
+                                    continue
                                 try:
                                     sc = fut.result()
                                     
@@ -21625,7 +22689,8 @@ function FindProxyForURLEx(url, host) {{
                                                 p_ratio = p_sc / p_total if p_total > 0 else 0
                                                 c_ratio = sc / len(doms) if len(doms) > 0 else 0
                                                 
-                                                if p_ratio > c_ratio:
+                                                if (p_ratio > c_ratio
+                                                        and nova_general_scope.general_swap_allowed(svc, sc, len(doms), p_sc, p_total)):
                                                     msg_t = f"   >>> Найдена более сильная стратегия для {svc} ({p_sc}/{p_total} > {sc}/{len(doms)}) [из очереди]"
                                                     if root: root.after(0, lambda m=msg_t: log_print(m))
                                                     
@@ -21659,7 +22724,8 @@ function FindProxyForURLEx(url, host) {{
                                         pending_hotswap.append((sc, strat, svc, len(doms)))
 
 
-                                    if baseline_ready and not is_current and curr_ratio > bl_ratio:
+                                    if (baseline_ready and not is_current and curr_ratio > bl_ratio
+                                            and nova_general_scope.general_swap_allowed(svc, bl_score, bl_total, sc, len(doms))):
                                          # Thread-safe логирование в GUI
                                          msg_t = f"   >>> Найдена более сильная стратегия для {svc} ({sc}/{len(doms)} > {bl_score}/{bl_total})"
                                          if root: root.after(0, lambda m=msg_t: log_print(m))
@@ -21963,8 +23029,22 @@ function FindProxyForURLEx(url, host) {{
                                     
                                     if svc == "general":
                                         if best_strat and "args" in best_strat:
-                                            main_data["general"] = best_strat["args"]
-                                            updated_active = True
+                                            # Замена активной general только при измеримом выигрыше у ТЕКУЩЕЙ
+                                            # на той же панели (оба счёта из этого прогона, не из кэша).
+                                            _san_g = lambda a: sanitize_service_strategy_args("general", a)
+                                            _cur_g = _san_g(main_data.get("general") or [])
+                                            _cur_c = next((c for c in active_candidates
+                                                           if c is not best_cand and _san_g(c["strat"].get("args") or []) == _cur_g), None)
+                                            if (not _cur_g or _san_g(best_strat["args"]) == _cur_g
+                                                    or (_cur_c is not None and _cur_c["total"] == best_cand["total"]
+                                                        and nova_general_scope.general_swap_allowed(
+                                                            "general", _cur_c["score"], _cur_c["total"],
+                                                            best_cand["score"], best_cand["total"]))):
+                                                main_data["general"] = best_strat["args"]
+                                                updated_active = True
+                                            else:
+                                                log_func("[Sorter] general: замена не принята — выигрыш у текущей меньше порога "
+                                                         f"({best_strat.get('name', '?')}: {best_cand['score']}/{best_cand['total']})")
                                         # Лестница по нишам, а не первые N по счёту.
                                         for key in [k for k in main_data
                                                     if k.startswith(ALT_SLOT_PREFIX) or k.startswith("hard_")]:
@@ -21975,7 +23055,12 @@ function FindProxyForURLEx(url, host) {{
                                             main_data[f"{ALT_SLOT_PREFIX}{i + 1}"] = entry["args"]
                                             updated_active = True
                                     else:
-                                        if best_strat and "args" in best_strat:
+                                        pinned_entry = pinned_service_strategy(svc, existing_list)
+                                        if pinned_entry:
+                                            if main_data.get(svc) != pinned_entry["args"]:
+                                                main_data[svc] = list(pinned_entry["args"])
+                                                updated_active = True
+                                        elif best_strat and "args" in best_strat:
                                             main_data[svc] = best_strat["args"]
                                             updated_active = True
                                     
@@ -22019,6 +23104,13 @@ function FindProxyForURLEx(url, host) {{
                                 
                                 final_active = [x["strat"] for x in active_candidates]
                                 
+                            # The pinned entry never leaves the pool, whatever it scored.
+                            pinned_entry = pinned_service_strategy(svc, existing_list)
+                            if pinned_entry:
+                                kept = {x.get('name') for x in final_active} | {x.get('name') for x in unchecked_strategies}
+                                if pinned_entry.get('name') not in kept:
+                                    final_active = [pinned_entry] + list(final_active)
+
                             # LOGGING
                             if IS_DEBUG_MODE:
                                  top_names = [x.get('name', 'Unknown') for x in final_active[:5]]
@@ -22190,6 +23282,8 @@ function FindProxyForURLEx(url, host) {{
                          services_to_prune = ["general", "youtube", "discord"] # Removed whatsapp, telegram
                          
                          for svc_p in services_to_prune:
+                             if _rust_general_owned[0] and svc_p == "general":
+                                 continue
                              if svc_p == "discord": lim = 99
                              else: lim = 36 if svc_p == "general" else 12  # FIX: Reduced from 60
                              p_path = os.path.join(base_dir, "strat", f"{svc_p}.json")
@@ -22524,6 +23618,8 @@ function FindProxyForURLEx(url, host) {{
                                 
                                 # Дозаполняем
                                 for svc, target in targets.items():
+                                    if _rust_general_owned[0] and svc == "general":
+                                        continue
                                     current = current_counts.get(svc, 0)
                                     deficit = target - current
                                     
@@ -22559,7 +23655,7 @@ function FindProxyForURLEx(url, host) {{
                             learning_data = load_learning_data()  # Загружаем статистику один раз
                             
                             # Filter out strategies for perfect services (100% success)
-                            strategies_to_evolve = [x for x in strategies_to_evolve if x[1] not in perfect_services]
+                            strategies_to_evolve = [x for x in strategies_to_evolve if x[1] not in perfect_services and not (_rust_general_owned[0] and x[1] == 'general')]
 
                             reset_domain_offset_counter()  # Сбрасываем счётчик offset для диверсификации
                             
@@ -22766,7 +23862,8 @@ function FindProxyForURLEx(url, host) {{
                                         bl_ratio = bl_score / bl_total if bl_total > 0 else -1
                                         curr_ratio = sc / total_cnt if total_cnt > 0 else 0
                                         
-                                        if curr_ratio > bl_ratio:
+                                        if (curr_ratio > bl_ratio
+                                                and nova_general_scope.general_swap_allowed(svc_t, bl_score, bl_total, sc, total_cnt)):
                                              log_func(f"{prefix} >>> Улучшение для {svc_t}: {sc}/{total_cnt} (было {bl_score}/{bl_total}) -> {strat_t['name']}")
                                              service_baselines[svc_t] = sc
                                              service_totals[svc_t] = total_cnt
@@ -22859,6 +23956,8 @@ function FindProxyForURLEx(url, host) {{
                         try:
                             log_func("[Check] Финальная очистка стратегий...")
                             for svc_final in ["general", "youtube"]: # Removed whatsapp, telegram
+                                if _rust_general_owned[0] and svc_final == "general":
+                                    continue
                                 lim_final = 36 if svc_final == "general" else 12
                                 p_final = os.path.join(base_dir, "strat", f"{svc_final}.json")
                                 
@@ -25364,24 +26463,37 @@ function FindProxyForURLEx(url, host) {{
                 extra = "OpenService error 5"
                 state["text"] = f"{state['text']}\n{extra}".strip()
 
+        if state["pending_delete"]:
+            # DeleteService after load is WinDivert's normal lifetime, not a broken device.
+            # A NO_INSTALL open distinguishes a usable shared driver from a genuinely stuck unload.
+            state["registration_pending_delete"] = True
+            device_probe = globals().get("_probe_windivert_minimal_open_error")
+            if callable(device_probe) and device_probe() == 0:
+                # SCM also writes Start=4 when it marks a running service for deletion, so
+                # "disabled" here is the same lifetime artifact; the open proves the driver works.
+                state["registration_disabled"] = state["disabled"]
+                state.update(pending_delete=False, disabled=False, running=True, stopped=False,
+                             missing=False, exists=True, driver_bad_state=False)
+        elif state["disabled"] and state["running"] and not state["missing"]:
+            # Start=4 on a driver that is already loaded (some other program or an old cleanup
+            # disabled the registration): the loaded driver keeps working and WinDivertOpen
+            # reaches the device without touching the service. Judge it by the device, not by
+            # the registry flag, or Auto skips the observer and the redirect for nothing.
+            device_probe = globals().get("_probe_windivert_minimal_open_error")
+            if callable(device_probe) and device_probe() == 0:
+                state["registration_disabled"] = True
+                state["disabled"] = False
         return state
 
     def _probe_windivert_config_state(driver_image_path, timeout=4):
-        rc, out, err = _run_hidden_sc(
-            "config", "windivert",
-            "type=", "kernel",
-            "start=", "demand",
-            "binPath=", driver_image_path,
-            timeout=timeout
-        )
-        msg = "\n".join(part for part in [out.strip(), err.strip()] if part).strip()
+        access = _probe_windivert_service_access()
         return {
-            "configurable": rc == 0,
-            "missing": _is_sc_service_missing_text(msg),
-            "pending_delete": _is_windivert_pending_delete_text(msg),
-            "access_denied": ("5" in msg and "access is denied" in msg.lower()) or ("отказано" in msg.lower()),
-            "returncode": rc,
-            "message": msg,
+            "configurable": access["accessible"],
+            "missing": access["missing"],
+            "pending_delete": access["pending_delete"],
+            "access_denied": access["access_denied"],
+            "returncode": access["error_code"],
+            "message": access["message"],
         }
 
     def _wait_for_windivert_pending_delete_clear(driver_image_path, timeout=45.0, poll_interval=1.0):
@@ -25432,6 +26544,8 @@ function FindProxyForURLEx(url, host) {{
             return False
 
     def _write_windivert_registry(driver_image_path):
+        if not windivert_repair_allowed(get_bin_dir(), _query_windivert_service_state()):
+            raise RuntimeError("WinDivert is active or belongs to another application")
         import winreg
 
         reg_path = r"SYSTEM\CurrentControlSet\Services\WinDivert"
@@ -25447,10 +26561,6 @@ function FindProxyForURLEx(url, host) {{
             winreg.SetValueEx(key, "ErrorControl", 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(key, "ImagePath", 0, winreg.REG_EXPAND_SZ, driver_image_path)
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "WinDivert")
-            try:
-                winreg.DeleteValue(key, "DeleteFlag")
-            except OSError:
-                pass
         finally:
             winreg.CloseKey(key)
 
@@ -25476,7 +26586,7 @@ function FindProxyForURLEx(url, host) {{
             dll.WinDivertClose.argtypes = [wintypes.HANDLE]
             dll.WinDivertClose.restype = wintypes.BOOL
             ctypes.set_last_error(0)
-            handle = dll.WinDivertOpen(b"false", 0, 0, 0)
+            handle = dll.WinDivertOpen(b"false", 0, 0, 0x10)  # WINDIVERT_FLAG_NO_INSTALL
             if handle in (None, 0, ctypes.c_void_p(-1).value):
                 return ctypes.get_last_error() or ctypes.windll.kernel32.GetLastError()
             return 0
@@ -25498,6 +26608,11 @@ function FindProxyForURLEx(url, host) {{
         if _windivert_registration_reset_attempted:
             if log_func:
                 log_func("[Repair] Повторный сброс регистрации WinDivert пропущен: попытка уже выполнялась в этом цикле запуска.")
+            return False
+
+        if not windivert_repair_allowed(get_bin_dir(), _query_windivert_service_state()):
+            if log_func:
+                log_func("[Repair] Сброс общей службы WinDivert пропущен: драйвер используется или принадлежит другой программе.")
             return False
 
         if not _repair_lock.acquire(timeout=10.0):
@@ -25525,15 +26640,7 @@ function FindProxyForURLEx(url, host) {{
             ):
                 with contextlib.suppress(Exception):
                     _terminate_helper_pid(os.path.join(get_base_dir(), "temp", pid_name))
-            for image_name in ("winws.exe", "winws_test.exe"):
-                with contextlib.suppress(Exception):
-                    subprocess.run(
-                        ["taskkill", "/F", "/IM", image_name],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                        timeout=4,
-                    )
+            kill_images_in_dir(("winws.exe", "winws_test.exe"), get_bin_dir())
 
             _run_hidden_sc("stop", "windivert", timeout=6)
             delete_rc, delete_out, delete_err = _run_hidden_sc("delete", "windivert", timeout=6)
@@ -25600,6 +26707,10 @@ function FindProxyForURLEx(url, host) {{
             _repair_lock.release()
 
     def _normalize_windivert_start_mode(driver_image_path, log_func=None):
+        if not windivert_repair_allowed(get_bin_dir(), _query_windivert_service_state()):
+            if log_func:
+                log_func("[Repair] Настройки общей службы WinDivert сохранены без изменений.")
+            return False
         last_state = {}
         for attempt in range(2):
             try:
@@ -25633,34 +26744,9 @@ function FindProxyForURLEx(url, host) {{
         return False
 
     def _clear_windivert_delete_flag(log_func=None):
-        try:
-            import winreg
-
-            reg_path = r"SYSTEM\CurrentControlSet\Services\WinDivert"
-            key = winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                reg_path,
-                0,
-                winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0)
-            )
-            try:
-                try:
-                    delete_flag_val = winreg.QueryValueEx(key, "DeleteFlag")[0]
-                except OSError:
-                    return False
-
-                if int(delete_flag_val or 0) != 0:
-                    winreg.DeleteValue(key, "DeleteFlag")
-                    if log_func:
-                        log_func("[Repair] Удалён реестровый DeleteFlag для WinDivert.")
-                    return True
-                return False
-            finally:
-                winreg.CloseKey(key)
-        except Exception as e:
-            if log_func:
-                log_func(f"[Repair] Не удалось снять DeleteFlag: {e}")
-            return False
+        # DeleteFlag is part of WinDivert's shared-driver lifetime contract.
+        # Clearing it makes Nova's registration survive the last client indefinitely.
+        return False
 
     def repair_windivert_driver(log_func=None, exit_code=None, pending_delete_timeout=45.0):
         """
@@ -25711,6 +26797,10 @@ function FindProxyForURLEx(url, host) {{
             driver_image_path = f"\\??\\{driver_path}"
 
             initial_state = _query_windivert_service_state()
+            if not windivert_repair_allowed(get_bin_dir(), initial_state):
+                if log_func:
+                    log_func("[Repair] Общая служба WinDivert занята или принадлежит другой программе: ремонт пропущен.")
+                return False
             if _windivert_unrecoverable_reason == "pending_delete_stuck":
                 if initial_state["pending_delete"]:
                     if log_func:
@@ -25744,8 +26834,8 @@ function FindProxyForURLEx(url, host) {{
 
             # 1. Kill any WinWS remnants that might be holding the driver
             try:
-                subprocess.run(["taskkill", "/F", "/IM", "winws.exe"], creationflags=subprocess.CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["taskkill", "/F", "/IM", "winws_test.exe"], creationflags=subprocess.CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                kill_images_in_dir(('winws.exe',), get_bin_dir())
+                kill_images_in_dir(('winws_test.exe',), get_bin_dir())
             except:
                 pass
 
@@ -25906,8 +26996,7 @@ function FindProxyForURLEx(url, host) {{
             _repair_lock.release()
 
     def start_nova_service(silent=False, restart_mode=False):
-        global awaiting_manual_connect, service_start_requested_at
-        awaiting_manual_connect = False
+        global service_start_requested_at
         if not restart_mode:
             service_start_requested_at = time.monotonic()
         threading.Thread(target=_start_nova_service_impl, args=(silent, restart_mode), daemon=True).start()
@@ -26132,14 +27221,23 @@ function FindProxyForURLEx(url, host) {{
 
         download_url = ""
         digest = ""
+        # Since 1.46 the installer carries its version (NovaSetup-1.46.exe); the plain NovaSetup.exe is
+        # still attached for the clients that only know that name. Either one is the installer.
+        legacy_asset = None
         for asset in (data.get("assets") or []):
-            if str(asset.get("name") or "").strip().lower() == "novasetup.exe":
+            asset_name = str(asset.get("name") or "").strip().lower()
+            if re.fullmatch(r"novasetup-[0-9][0-9a-z.\-]*\.exe", asset_name):
                 download_url = str(asset.get("browser_download_url") or "").strip()
                 digest = str(asset.get("digest") or "").strip()
                 break
+            if asset_name == "novasetup.exe":
+                legacy_asset = asset
+        if not download_url and legacy_asset is not None:
+            download_url = str(legacy_asset.get("browser_download_url") or "").strip()
+            digest = str(legacy_asset.get("digest") or "").strip()
 
         if not latest_version or not download_url:
-            return None, f"в релизе {tag_name or '?'} нет тега или файла NovaSetup.exe"
+            return None, f"в релизе {tag_name or '?'} нет тега или файла NovaSetup-<версия>.exe / NovaSetup.exe"
 
         # Контрольную сумму считает сам GitHub и отдаёт её полем digest вида
         # «sha256:<hex>» — класть рядом отдельный файл с суммой незачем.
@@ -26335,7 +27433,7 @@ function FindProxyForURLEx(url, host) {{
                 return
 
             if not manifest.get("available"):
-                native_message_box(f"У вас уже актуальная версия Nova ({CURRENT_VERSION}).", "Nova - Обновление", 0x40)
+                native_message_box("У вас уже актуальная версия Nova.", "Nova - Обновление", 0x40)
                 return
 
             answer = native_message_box(
@@ -27632,6 +28730,145 @@ function FindProxyForURLEx(url, host) {{
                     return
                 time.sleep(1)
 
+    # Direct-reachability verdicts for browsers on «Auto» (resources/nova_route_verdicts.py, D55).
+    # What it costs, on purpose little: one probe of ~6 KB every 5 s at most, only while the browsers
+    # are on «Auto», no foreign VPN is up and no profile start is running (the connect animation and
+    # the CPU belong to the connect). A host is probed twice to become direct, rechecked every ~5 h;
+    # a failed one backs off to 2 h. The PAC is rebuilt only when a verdict actually changes, and at
+    # most once per 20 s.
+    _route_verdicts_lock = threading.Lock()
+    _route_verdicts_state = {"store": None}
+
+    def _route_verdict_store():
+        with _route_verdicts_lock:
+            if _route_verdicts_state["store"] is None:
+                _route_verdicts_state["store"] = nova_route_verdicts.VerdictStore(
+                    os.path.join(get_base_dir(), "temp", "route-verdicts.json")).load()
+            return _route_verdicts_state["store"]
+
+    def route_verdict_direct_hosts():
+        """Names that open directly right now, for the PAC; empty until the first probes land."""
+        store = _route_verdict_store()
+        with _route_verdicts_lock:
+            return store.direct_ok_hosts()
+
+    def route_verdict_bad_hosts():
+        """Names whose direct probe failed recently enough to count: the only ones kept off DIRECT for YouTube."""
+        store = _route_verdict_store()
+        with _route_verdicts_lock:
+            return store.bad_hosts()
+
+    MAX_UNLISTED_PAC_HOSTS = 300
+
+    def _unlisted_observed_path():
+        return os.path.join(get_base_dir(), "temp", "unlisted-observed.json")
+
+    def route_verdict_unlisted_hosts():
+        """(direct_ok, direct_bad) among the hosts the 1376 decision proxy has seen: the PAC's unlisted sets (D75)."""
+        seen = {row[0] for row in nova_unlisted_route.read_observed(_unlisted_observed_path())}
+        store = _route_verdict_store()
+        with _route_verdicts_lock:
+            ok = [h for h in store.direct_ok_hosts() if h in seen]
+            bad = [h for h in store.bad_hosts() if h in seen]
+        return ok, bad
+
+    def _ingest_unlisted_observations(store, seen_at):
+        """Book what the decision proxy saw as verdict samples. `seen_at`: host -> `at` already booked.
+
+        One sample per host per CONFIRM_GAP_SEC: a browser opens six connections at once, and six identical
+        rows must not count as six separate probes. Returns True when any effective verdict changed."""
+        changed = False
+        for host, route, why, at in nova_unlisted_route.read_observed(_unlisted_observed_path()):
+            key = nova_route_verdicts.host_key(host)
+            prev = seen_at.get(key, 0.0)
+            if not key or at <= prev or (prev and at - prev < nova_route_verdicts.CONFIRM_GAP_SEC):
+                continue
+            seen_at[key] = at
+            with _route_verdicts_lock:
+                if store.record(key, route == "direct", why or route):
+                    changed = True
+        return changed
+
+    def _route_verdict_candidates():
+        base = get_base_dir()
+        pac = globals().get("pac_manager")
+        load = pac._load_domain_list if pac is not None else (lambda _path: [])
+        youtube = list(sanitize_youtube_domain_list(load(os.path.join(base, "list", "youtube.txt"))))
+        youtube.extend(sorted(nova_vpn_slots.YOUTUBE_ROUTE_FOLLOWERS))
+        observed = [row[0] for row in reversed(nova_unlisted_route.read_observed(_unlisted_observed_path()))][:MAX_UNLISTED_PAC_HOSTS]
+        return nova_route_verdicts.candidate_hosts(
+            youtube, nova_route_verdicts.DISCORD_PROBE_HOSTS, observed, sorted(load(os.path.join(base, "list", "main.txt"))))
+
+    def _route_verdicts_may_run():
+        if is_closing or globals().get("is_vpn_active"):
+            return False  # I10: a foreign tunnel makes «direct» mean something else
+        try:
+            if load_routing_settings and get_routing_pac_config(load_routing_settings()).get("mode") != "hybrid":
+                return False
+        except Exception:
+            return False
+        with _slot_inflight_lock:
+            return not _slot_inflight
+
+    def route_verdict_worker(log_func):
+        my_run_id = SERVICE_RUN_ID
+        PROBE_GAP_SEC = 5.0
+        IDLE_SEC = 15.0  # also the lag before a decision-proxy observation (D75) becomes a verdict
+        REGEN_GAP_SEC = 20.0
+        store = _route_verdict_store()
+        observed_seen_at = {}
+        last_regen = 0.0
+        pending_regen = False
+        candidates = []
+        candidates_at = 0.0
+        while not is_closing and SERVICE_RUN_ID == my_run_id:
+            wait = IDLE_SEC
+            try:
+                if _route_verdicts_may_run():
+                    now = time.time()
+                    if not candidates or now - candidates_at > 600.0:
+                        candidates = _route_verdict_candidates()
+                        candidates_at = now
+                        with _route_verdicts_lock:
+                            store.forget_except(candidates)
+                    if _ingest_unlisted_observations(store, observed_seen_at):
+                        pending_regen = True
+                    with _route_verdicts_lock:
+                        if store.dirty:
+                            store.save()
+                        due = store.due(candidates, now, limit=1)
+                    if due:
+                        host = due[0]
+                        result = nova_direct_probe.probe(host)
+                        with _route_verdicts_lock:
+                            if result.get("ok") is None:
+                                # Could not judge (no DNS, local error): no verdict, but leave the head of
+                                # the queue, or this one host is probed every 5 s and nothing else ever is.
+                                store.defer(host, why=result.get("why", ""))
+                                changed = False
+                            else:
+                                changed = store.record(host, result.get("ok"), result.get("why", ""))
+                            if store.dirty:
+                                store.save()
+                        if changed:
+                            pending_regen = True
+                            log_func(f"[Маршруты] {host}: напрямую {'открывается' if result.get('ok') else 'не открывается'}"
+                                     f" ({result.get('why')}, {result.get('ms')} мс).")
+                        wait = PROBE_GAP_SEC
+                if pending_regen and time.time() - last_regen >= REGEN_GAP_SEC:
+                    pending_regen = False
+                    last_regen = time.time()
+                    pac = globals().get("pac_manager")
+                    if pac is not None:
+                        pac.generate_pac()
+            except Exception as e:
+                safe_trace(f"[Маршруты] verdict worker: {e}")
+                wait = IDLE_SEC
+            slept = 0.0
+            while slept < wait and not is_closing:
+                time.sleep(0.5)
+                slept += 0.5
+
     def list_sync_worker(log_func):
         """Сверка list/*.txt с эталоном в github.com/confeden/nova_updates (nova_pc/).
 
@@ -27710,6 +28947,15 @@ function FindProxyForURLEx(url, host) {{
 
 
     SERVICES_RUNNING = False
+    _VPN_MONITOR_STARTED = False
+
+    def vpn_monitor_once(log_func):
+        """One VPN monitor per process: it also runs while Nova waits for ПОДКЛЮЧИТЬ (no autoconnect)."""
+        global _VPN_MONITOR_STARTED
+        if _VPN_MONITOR_STARTED:
+            return
+        _VPN_MONITOR_STARTED = True
+        vpn_monitor_worker(log_func)
 
     def start_services_threads(log_func=None):
         """Helper to start all background threads (Global Context)"""
@@ -27783,6 +29029,7 @@ function FindProxyForURLEx(url, host) {{
         # raw.githubusercontent.com из России напрямую не отвечает.
         _start_worker("NovaListSync", list_sync_worker, (log_func,), delay=15.0)
         _start_worker("NovaAiRegion", ai_region_worker, (log_func,), delay=25.0)
+        _start_worker("NovaRouteVerdicts", route_verdict_worker, (log_func,), delay=40.0)
 
         # === CORE CHECKERS ===
         for idx in range(2):
@@ -27792,7 +29039,8 @@ function FindProxyForURLEx(url, host) {{
         _start_worker("NovaExcludeAutoMonitor", exclude_auto_monitor_worker, (log_func,), delay=4.0)
         
         # === HEAVY / LOWER PRIORITY ===
-        _start_worker("NovaVpnMonitor", vpn_monitor_worker, (log_func,), delay=5.0)
+        _start_worker("NovaVpnMonitor", vpn_monitor_once, (log_func,), delay=5.0)
+        _start_worker("NovaRustGeneral", rust_general_probe_worker, (log_func,), delay=1.0)
         _start_worker("NovaAdvancedStrategyChecker", advanced_strategy_checker_worker, (log_func,), delay=8.0)
         _start_worker("NovaHardStrategyMatcher", hard_strategy_matcher_worker, (log_func,), delay=9.0)
         _start_worker("NovaBoostEvolution", boost_evolution_worker, (log_func,), delay=10.0)
@@ -28184,14 +29432,7 @@ function FindProxyForURLEx(url, host) {{
         # 0.8s was previously proven insufficient; 1.2s is required for stable re-attach.
         # On a cold start (driver not loaded), sc stop returns non-zero instantly → skip wait.
         _driver_was_running = False
-        try:
-             if not restart_mode:
-                 _sc_result = subprocess.run(["sc", "stop", "windivert"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, timeout=2)
-                 _driver_was_running = (_sc_result.returncode == 0)
-        except subprocess.TimeoutExpired:
-            _windivert_stuck = True
-            _driver_was_running = True
-        except: pass
+        # WinDivertOpen attaches to the shared driver; no global stop on startup.
 
         try:
             _windivert_state = _query_windivert_service_state()
@@ -28263,23 +29504,17 @@ function FindProxyForURLEx(url, host) {{
         # corrupts TCP packets (causing WARP proxy connections to silently fail).
         time.sleep(1.2 if _driver_was_running else 0.1)
 
+        # The DNS-AI guard is a winws too: the full core replaces it.
+        with contextlib.suppress(Exception):
+            stop_dns_ai_guard()
+
         # Kill old winws process
         try:
-            subprocess.run(["taskkill", "/F", "/IM", WINWS_FILENAME],
-                           creationflags=subprocess.CREATE_NO_WINDOW,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            kill_images_in_dir((WINWS_FILENAME,), get_bin_dir())
         except subprocess.TimeoutExpired:
             _windivert_stuck = True
         except: pass
         
-        if not restart_mode:
-            try:
-                subprocess.run(["sc", "stop", "windivert"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=2)
-            except subprocess.TimeoutExpired:
-                _windivert_stuck = True
-            except: pass
 
         if not restart_mode and _env_bool_global("NOVA_WARP_EARLY_START", True):
             try:
@@ -28331,7 +29566,7 @@ function FindProxyForURLEx(url, host) {{
         service_start_requested_at = 0.0
         try: restart_requested_event.clear()
         except: pass
-        root.after(0, lambda: btn_toggle.config(text="ОТКЛЮЧИТЬ"))
+        root.after(0, lambda: btn_toggle.config(text=_connect_button_text()))
         root.after(0, lambda: status_label.config(text="ПОДКЛЮЧЕНИЕ", fg=COLOR_TEXT_WARNING))
 
         paths = ensure_structure()
@@ -28552,6 +29787,21 @@ function FindProxyForURLEx(url, host) {{
         except: pass
 
         num_specific_strats_added = 0
+        # DNS-AI (dns./cf./ru.dns-ai.ru) has a profile of its own and goes first: without it these
+        # names fell through to `general`. The same list and strategy feed the guard after «Отключить».
+        try:
+            dns_ai_profile = nova_dns_ai.winws_profile_args(
+                strategies,
+                nova_dns_ai.write_runtime_hostlist(os.path.join(get_base_dir(), "temp", "dns_ai_runtime.txt")),
+                _abs_fake_arg,
+            )
+        except Exception as _e:
+            dns_ai_profile = []
+            if not silent:
+                print(f"[Init] DNS-AI profile skipped: {_e}")
+        if dns_ai_profile:
+            args.extend(dns_ai_profile)
+            num_specific_strats_added += 1
         for strat_name in strat_keys:
             if strat_name.startswith("_"): continue
             
@@ -28641,6 +29891,21 @@ function FindProxyForURLEx(url, host) {{
                     if arg.startswith("--wf-tcp"): args.append(arg.replace("--wf-tcp", "--filter-tcp"))
                     elif arg.startswith("--wf-udp"): args.append(arg.replace("--wf-udp", "--filter-udp"))
                     else: args.append(arg)
+
+            if strat_name == "discord":
+                # Discord на TCP 443 (discord.com, gateway, cdn, googleapis-вложения): собственный
+                # профиль Discord ловит только 2053-8443, general их исключает через main.txt —
+                # без этого блока они шли без обхода. Стратегия Flowseal, см. nova_general_scope.
+                try:
+                    discord_web = nova_general_scope.discord_web_profile_args(
+                        strategies, discord_runtime_list_path, _abs_fake_arg)
+                except Exception as _e:
+                    discord_web = []
+                    if not silent: print(f"[Init] Профиль Discord 443 пропущен: {_e}")
+                if discord_web:
+                    args.append("--new")
+                    args.extend(exclusions)
+                    args.extend(discord_web)
 
         # General — профиль «всё остальное»: стоит последним, без --hostlist и
         # --ipset и ловит любой сайт на своих портах, кроме исключений и списков
@@ -28929,7 +30194,7 @@ function FindProxyForURLEx(url, host) {{
 
                 if not silent and root:
                     root.after(0, lambda: status_label.config(text="АКТИВНО : ТОЛЬКО EU", fg="#FFA500"))
-                    root.after(0, lambda: btn_toggle.config(text="ОТКЛЮЧИТЬ"))
+                    root.after(0, lambda: btn_toggle.config(text=_connect_button_text()))
 
                 if not silent:
                     log_print("[Init] WARP не запускается: нет активного ядра winws. RU-маршрут временно переведен на Opera.")
@@ -29144,7 +30409,7 @@ function FindProxyForURLEx(url, host) {{
                         # Update UI Status
                         if not silent and root:
                             root.after(0, lambda: status_label.config(text="ПОДКЛЮЧЕНИЕ", fg=COLOR_TEXT_WARNING))
-                            root.after(0, lambda: btn_toggle.config(text="ОТКЛЮЧИТЬ"))
+                            root.after(0, lambda: btn_toggle.config(text=_connect_button_text()))
 
                         try:
                             ndm = globals().get("novadivert_observer_manager")
@@ -29203,23 +30468,8 @@ function FindProxyForURLEx(url, host) {{
                                             time.sleep(_delay)
                                     log_print("[NovaDivert] Observer не запустился после всех попыток. App redirect будет недоступен; WARP/EU/PAC продолжают работать.")
                                 threading.Thread(target=_start_observer_with_retries, daemon=True, name="NovaDivertObserverStart").start()
-                            if nrm and wants_windivert_hybrid_backend(selected_backend_mode):
-                                def _start_redirect_with_retries():
-                                    retry_delays = [2.0, 3.0, 5.0, 8.0, 12.0, 15.0]
-                                    for _attempt, _delay in enumerate(retry_delays, start=1):
-                                        if is_closing or is_restarting:
-                                            return
-                                        try:
-                                            if nrm.start():
-                                                return
-                                        except:
-                                            pass
-                                        if is_closing or is_restarting:
-                                            return
-                                        if _attempt < len(retry_delays):
-                                            time.sleep(_delay)
-                                    log_print("[NovaDivert] Redirect не запустился после всех попыток. App redirect будет недоступен; WARP/EU/PAC продолжают работать.")
-                                threading.Thread(target=_start_redirect_with_retries, daemon=True, name="NovaDivertRedirectStart").start()
+                            if nrm and wants_windivert_hybrid_backend(selected_backend_mode) and routing_step_allowed("redirect"):
+                                threading.Thread(target=_start_redirect_with_retries, args=(nrm,), daemon=True, name="NovaDivertRedirectStart").start()
                         except Exception as _e:
                             if IS_DEBUG_MODE and not silent:
                                 log_print(f"[NovaDivert] Не удалось запланировать старт после стабилизации ядра: {_e}")
@@ -29370,6 +30620,70 @@ function FindProxyForURLEx(url, host) {{
                  threading.Thread(target=start_services_threads, args=(global_logger,), daemon=True).start()
              else:
                  if IS_DEBUG_MODE: safe_trace("[run_process] Hot-Restart detected, skipping threads launch.")
+
+    dns_ai_guard_process = None
+    _dns_ai_guard_lock = threading.Lock()
+
+    def _abs_fake_arg(arg):
+        """`--x=fake/foo.bin` -> absolute path, the same rewrite the main winws command gets."""
+        if "=" in arg and ".bin" in arg:
+            key, value = arg.split("=", 1)
+            fname = os.path.basename(value)
+            if os.path.exists(os.path.join(get_fake_dir(), fname)):
+                return f"{key}={os.path.join(get_base_dir(), 'fake', fname)}"
+        return arg
+
+    def stop_dns_ai_guard():
+        global dns_ai_guard_process
+        with _dns_ai_guard_lock:
+            proc, dns_ai_guard_process = dns_ai_guard_process, None
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+
+    def start_dns_ai_guard(log=None):
+        """«Отключить» гасит ядро, но пока Nova открыта, *.dns-ai.ru идёт напрямую только через стратегию.
+
+        Отдельный winws с одним профилем (тот же список и та же стратегия, что в основном). Не
+        запускается при закрытии, при чужом VPN (WinDivert там и есть причина паузы) и когда
+        полный старт уже идёт: тот сам гасит winws по имени.
+        """
+        global dns_ai_guard_process
+        log = log or globals().get("log_print", safe_trace)
+        with _dns_ai_guard_lock:
+            if dns_ai_guard_process is not None and dns_ai_guard_process.poll() is None:
+                return True
+            if is_closing or is_vpn_active or is_service_active or nova_start_pending():
+                return False
+            exe = os.path.join(get_bin_dir(), WINWS_FILENAME)
+            if not os.path.exists(exe):
+                return False
+            try:
+                strategies = load_strategies_from_file(ensure_structure()["strat_json"])
+                for key, value in list(strategies.items()):
+                    if isinstance(value, dict):
+                        strategies[key] = value.get("args", [])
+                hostlist = nova_dns_ai.write_runtime_hostlist(os.path.join(get_base_dir(), "temp", "dns_ai_runtime.txt"))
+                command = nova_dns_ai.winws_guard_command(exe, strategies, hostlist, _abs_fake_arg)
+                if not command:
+                    log("[DNS-AI] Нет стратегии для dns-ai.ru: winws после остановки не запускаю.")
+                    return False
+                proc = subprocess.Popen(command, cwd=get_bin_dir(), stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                dns_ai_guard_process = proc
+            except Exception as error:
+                log(f"[DNS-AI] winws для dns-ai.ru не запустился: {error}")
+                return False
+        time.sleep(1.0)
+        if proc.poll() is not None:
+            log(f"[DNS-AI] winws для dns-ai.ru завершился сразу (код {proc.poll()}).")
+            return False
+        log("[DNS-AI] Nova остановлена: winws продолжает обслуживать только dns-ai.ru по своей стратегии.")
+        return True
 
     def stop_nova_service(silent=False, wait_for_cleanup=False, restart_mode=False):
         global is_service_active, process, is_closing, nova_service_status, SERVICES_RUNNING, SERVICE_RUN_ID, has_connected_once
@@ -29528,45 +30842,29 @@ function FindProxyForURLEx(url, host) {{
             try:
                 # FIX: Hide debug message unless in debug mode
                 if not silent and IS_DEBUG_MODE: print("[Debug] Убиваем дочерние процессы...")
-                subprocess.run(["taskkill", "/F", "/IM", WINWS_FILENAME], 
-                             creationflags=subprocess.CREATE_NO_WINDOW, 
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                kill_images_in_dir((WINWS_FILENAME,), get_bin_dir())
                 # При HotSwap-паузе тоже убиваем winws_test.exe, иначе он держит WinDivert занятым.
                 if kill_test_instances:
-                    subprocess.run(["taskkill", "/F", "/IM", "winws_test.exe"],
-                                 creationflags=subprocess.CREATE_NO_WINDOW,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    kill_images_in_dir(('winws_test.exe',), get_bin_dir())
                 if not restart_mode:
                     _kill_singbox_processes_best_effort()
-                    subprocess.run(["taskkill", "/F", "/IM", "wireproxy-awg.exe", "/T"],
-                                 creationflags=subprocess.CREATE_NO_WINDOW,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    # Nova-owned names by construction: MASQUE helper and generator jobs,
-                    # Tor and its pluggable transport.
-                    for _nova_helper_name in ("nova-go.exe", "nova-tor.exe", "nova-lyrebird.exe"):
-                        subprocess.run(["taskkill", "/F", "/IM", _nova_helper_name, "/T"],
-                                     creationflags=subprocess.CREATE_NO_WINDOW,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    for _nwfp_service_name in _novawfp_service_image_names():
-                        subprocess.run(["taskkill", "/F", "/IM", _nwfp_service_name, "/T"],
-                                     creationflags=subprocess.CREATE_NO_WINDOW,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    kill_images_in_dir(("wireproxy-awg.exe", "nova-go.exe", "nova-tor.exe",
+                                        "nova-lyrebird.exe", *_novawfp_service_image_names()), get_bin_dir())
                     if managed_opera_owned:
                         try:
-                            subprocess.run(["taskkill", "/F", "/IM", "opera-proxy*"],
-                                         creationflags=subprocess.CREATE_NO_WINDOW,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            kill_images_in_dir(("opera-proxy*",), get_bin_dir())
                         except:
                             pass
             except: pass
             
-            # FIX: Force Driver Stop to release resources (but do not delete, to avoid startup delay/lock)
-            try:
-                if force_driver_stop:
-                    time.sleep(0.2)  # Даём ОС время закрыть дескрипторы файла после taskkill winws
-                    subprocess.run(["sc", "stop", "windivert"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-            except: pass
-            
+            # Mark only our registration for natural removal; foreign handles stay valid.
+            delete_windivert_if_nova(get_bin_dir(), log_print if not silent else None)
+
+            # A full stop (not a hot restart, not a restart of Nova, not an exit) keeps DNS-AI under its strategy.
+            if not restart_mode and not getattr(restart_nova, "_in_progress", False):
+                with contextlib.suppress(Exception):
+                    start_dns_ai_guard(log_print)
+
             if not silent: 
                 log_print("[Service] Все процессы завершены.")
                 print("Готово.\n")
@@ -29639,6 +30937,78 @@ function FindProxyForURLEx(url, host) {{
         return (not is_service_active and service_start_requested_at > 0
                 and time.monotonic() - service_start_requested_at < NOVA_START_GRACE_SEC)
 
+    def _start_redirect_with_retries(nrm):
+        """Start the WinDivert app redirect, retrying while the driver settles. Blocks: run on a thread."""
+        retry_delays = [2.0, 3.0, 5.0, 8.0, 12.0, 15.0]
+        for _attempt, _delay in enumerate(retry_delays, start=1):
+            if is_closing or is_restarting:
+                return
+            try:
+                if nrm.start():
+                    return
+            except:
+                pass
+            if is_closing or is_restarting:
+                return
+            if _attempt < len(retry_delays):
+                time.sleep(_delay)
+        log_print("[NovaDivert] Redirect не запустился после всех попыток. App redirect будет недоступен; WARP/EU/PAC продолжают работать.")
+
+    def engage_routing():
+        """ПОДКЛЮЧИТЬ при поднятом (или поднимающемся) VPN: включить пропущенную маршрутизацию.
+
+        VPN здесь не трогается - его вела обычная последовательность запуска. Делается
+        только то, что routing_step_allowed() отложил: системный PAC, NRPT, редирект.
+        """
+        skipped = release_routing_hold()
+        try:
+            log_print("[Routing] Маршрутизация включена кнопкой ПОДКЛЮЧИТЬ.")
+        except Exception:
+            pass
+        try:
+            if root:
+                def _ack():
+                    btn_toggle.config(text="ОТКЛЮЧИТЬ")
+                    # «ГОТОВ К ЗАПУСКУ» -> «ПОДКЛЮЧЕНИЕ»: кольца идут, пока шаги выполняются.
+                    status_label.config(text="ПОДКЛЮЧЕНИЕ", fg=COLOR_TEXT_WARNING)
+                root.after(0, _ack)
+        except Exception:
+            pass
+
+        def _worker():
+            logger = globals().get("log_print", safe_trace)
+            try:
+                if "system_proxy" in skipped:
+                    pm = globals().get("pac_manager")
+                    if pm:
+                        # The PAC server starts on its own thread during launch; a PAC URL with
+                        # nothing behind it would leave browsers without a proxy for a moment.
+                        deadline = time.time() + 30.0
+                        while time.time() < deadline and not is_closing and not pm._is_pac_server_alive():
+                            time.sleep(0.3)
+                        if pm._is_pac_server_alive():
+                            pm.set_system_proxy()
+                        else:
+                            logger("[Routing] PAC-сервер ещё не поднят: системный прокси поставит сторож PAC.")
+                if "nrpt" in skipped:
+                    refresh_nrpt_for_system_dns(log_func=logger)
+                if "redirect" in skipped:
+                    nrm = globals().get("novadivert_redirect_manager")
+                    if nrm:
+                        _start_redirect_with_retries(nrm)
+            except Exception as e:
+                logger(f"[Routing] Не удалось включить маршрутизацию: {e}")
+            # Опрос индикаторов перерисовывает подпись только при смене состояния туннелей, а
+            # они уже подняты и не меняются: без этого «ПОДКЛЮЧЕНИЕ» осталось бы навсегда.
+            try:
+                state = globals().get("_main_indicator_last")
+                if state and root:
+                    root.after(0, lambda: apply_main_connection_indicator_state(*state))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="NovaEngageRouting").start()
+
     # === SPAM PROTECTION & SEQUENTIAL EXECUTION ===
     toggle_queue = queue.Queue()
     
@@ -29651,7 +31021,11 @@ function FindProxyForURLEx(url, host) {{
                 is_running = (process is not None)
                 start_pending = nova_start_pending()
                 
-                if cmd == "start" and (is_running or is_service_active or start_pending):
+                if routing_held and (is_running or is_service_active or start_pending):
+                    # Автоподключение выключено: VPN уже поднят или поднимается, ждали только кнопки.
+                    # И «toggle», и «start» здесь значат «включить маршрутизацию», а не остановку.
+                    engage_routing()
+                elif cmd == "start" and (is_running or is_service_active or start_pending):
                     # request_nova_start(): Nova is up or on its way, and a start must never become a stop.
                     pass
                 elif is_running:
@@ -29672,6 +31046,8 @@ function FindProxyForURLEx(url, host) {{
                         global SERVICE_RUN_ID
                         SERVICE_RUN_ID += 1
                     except: pass
+                    # A start from a stopped state is a full connect: nothing is left to hold back.
+                    release_routing_hold()
 
                     if is_vpn_active: # Check VPN again in worker
                          root.after(0, lambda: messagebox.showinfo("VPN активен", "Nova не может быть запущен, пока активно VPN-соединение."))
@@ -29713,20 +31089,33 @@ function FindProxyForURLEx(url, host) {{
         if is_vpn_active:
             return "paused"
         if process is not None or is_service_active or nova_start_pending():
+            if routing_held:
+                # VPN is up without routing (autoconnect off): this call means "connect".
+                toggle_queue.put("start")
+                return "queued"
             return "running"
         toggle_queue.put("start")
         return "queued"
 
-    def on_closing():
+    def on_closing(restart=False):
         global is_closing, process, is_service_active, nova_service_status, SERVICES_RUNNING, SERVICE_RUN_ID
+        if is_closing:
+            return
         
-        # Захватываем геометрию в главном потоке ДО уничтожения/скрытия окна
+        # Capture all Tk state before the worker starts.
+        restart_nova._in_progress = restart
+        try:
+            stop_dns_ai_guard()
+        except Exception:
+            pass
         main_geo = None
         log_geo = None
+        show_log = False
         try:
             main_geo = root.geometry()
             if log_window and tk.Toplevel.winfo_exists(log_window):
                 log_geo = log_window.geometry()
+                show_log = str(log_window.state()) == "normal"
         except: pass
         
         # === VISUAL SPEEDUP: Hide windows immediately ===
@@ -29742,10 +31131,6 @@ function FindProxyForURLEx(url, host) {{
         except Exception:
             pass
         
-        # Ensure tray icon is removed
-        try: cleanup_tray()
-        except: pass
-
         # FIX: Set shutdown flags FIRST so that workers/watchdogs cannot resurrect services during exit.
         is_closing = True
         is_service_active = False
@@ -29756,205 +31141,119 @@ function FindProxyForURLEx(url, host) {{
         except:
             pass
         
-        def _heavy_cleanup():
-            """All potentially-blocking cleanup. Runs in a thread with hard timeout."""
+        appearance_state = dict(globals().get('APPEARANCE') or {})
+        scene = globals().get('main_scene')
+
+        def _save_exit_state():
+            if scene is not None and appearance_state:
+                scene.flush_preferences(appearance_state)
+            state = {}
+            if main_geo:
+                state["main_geometry"] = main_geo
+            if log_geo:
+                state["log_size"] = log_geo
+            if state:
+                save_window_state(**state)
+            if dns_manager:
+                dns_manager.save_cache()
+            save_visited_domains()
+            save_ip_history()
+            save_exclude_auto_checked()
+            flush_learning_data()
+            pending = []
+            while not check_queue.empty():
+                try:
+                    pending.append(check_queue.get_nowait())
+                except queue.Empty:
+                    break
+            if pending:
+                save_json_safe(PENDING_CHECKS_FILE, pending)
+
+        def _stop_owned_warp_service():
+            if service_points_into(NOVA_WARP_SERVICE, get_bin_dir()):
+                result = subprocess.run(
+                    ["sc", "stop", NOVA_WARP_SERVICE], timeout=2,
+                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                if result.returncode not in (0, 1060, 1062):
+                    raise RuntimeError(f"sc stop {NOVA_WARP_SERVICE}: {result.returncode}")
+
+        def _kill_owned_children():
+            # One native snapshot, validated image paths and retained process handles.
+            # No /IM, PowerShell process scans, or per-image service waits.
             try:
-                # Restore Proxy first!
+                service_images = (("warp-svc.exe",) if service_points_into(NOVA_WARP_SERVICE, get_bin_dir()) else ())
+                return kill_images_in_dir(service_images, get_bin_dir(), root_pid=os.getpid())
+            except Exception as error:
+                log_print(f"[Выход] Не удалось завершить дочерние процессы: {error}")
+
+        exit_done = threading.Event()
+        restart_error = []
+
+        def _exit_worker():
+            started = time.monotonic()
+            try:
+                _kill_owned_children()
+                tasks = {"состояние": _save_exit_state, "трей": cleanup_tray,
+                         "DNS-правила": lambda: remove_nrpt_dns_unblock_on_exit(log_func=log_print, silent=False),
+                         "служба WARP": _stop_owned_warp_service}
+                if not restart:
+                    tasks["WinDivert"] = lambda: delete_windivert_if_nova(get_bin_dir(), log_print)
                 if pac_manager:
-                    pac_manager.restore_system_proxy()
-                    pac_manager.stop_server()
-            except: pass
+                    tasks["системный прокси"] = pac_manager.restore_system_proxy
+                # Registry/WinHTTP and NRPT restoration must finish even on a cold PowerShell start.
+                critical = {"системный прокси", "DNS-правила"}
+                if restart:
+                    critical.update(("состояние", "служба WARP"))
+                failures = {}
+                pending = nova_shutdown.run_cleanup(tasks, timeout=1.0 if restart else 4.0, log=log_print,
+                                                    required=critical, required_timeout=12.0, failures=failures)
+                _kill_owned_children()
+                if restart:
+                    failed = critical.intersection(pending | set(failures))
+                    if failed:
+                        raise RuntimeError("Не завершена подготовка: " + ", ".join(sorted(failed)))
+                    command = nova_shutdown.restart_command(
+                        sys.argv, sys.executable, compiled=getattr(sys, 'frozen', False) or '__compiled__' in globals(),
+                        debug=_has_debug_cli_flag(), show_log=show_log)
+                    # The replacement must never enter the final child-process sweep.
+                    app_mut = globals().get('app_mutex')
+                    if app_mut:
+                        if not ctypes.windll.kernel32.CloseHandle(app_mut):
+                            raise ctypes.WinError()
+                        globals()['app_mutex'] = None
+                    nova_shutdown.launch_restart(command, get_base_dir())
+                    log_print(f"[Restart] Новая копия запущена за {time.monotonic() - started:.2f} с.")
+            except Exception as error:
+                if restart:
+                    restart_error.append(str(error))
+                log_print(f"[Выход] Ошибка завершения: {error}")
+            finally:
+                log_print(f"[Выход] Очистка завершена за {time.monotonic() - started:.2f} с.")
+                exit_done.set()
 
+        def _poll_exit():
+            global is_closing
+            if not exit_done.is_set():
+                root.after(25, _poll_exit)
+                return
+            if restart_error:
+                if not globals().get('app_mutex'):
+                    globals()['app_mutex'] = ctypes.windll.kernel32.CreateMutexW(None, False, "Nova_Unique_Mutex_Lock")
+                is_closing = False
+                restart_nova._in_progress = False
+                root.deiconify()
+                btn_toggle.config(text="ПОДКЛЮЧИТЬ", state=tk.NORMAL)
+                status_label.config(text="ОСТАНОВЛЕНО", fg=COLOR_TEXT_FAIL)
+                messagebox.showerror("Перезапуск Nova", restart_error[0], parent=root)
+                return
             try:
-                remove_nrpt_dns_unblock_on_exit(silent=True)
-            except: pass
+                root.destroy()
+            finally:
+                SESSION_CONSOLE_LOG.close()
+                os._exit(0)
 
-            try:
-                if warp_manager:
-                    warp_manager.stop_service()
-            except: pass
-
-            try:
-                # close(), not stop(): it also releases the Job Object, and this thread
-                # already runs under the 5 s join below.
-                tm = get_tor_manager(create=False)
-                if tm is not None:
-                    tm.close()
-            except Exception:
-                pass
-
-            try:
-                for _, relay_manager in _iter_public_relay_managers():
-                    if relay_manager:
-                        relay_manager.stop()
-            except:
-                pass
-
-            try:
-                if 'novawfp_tcp_proxy_manager' in globals() and novawfp_tcp_proxy_manager:
-                    novawfp_tcp_proxy_manager.stop()
-            except:
-                pass
-
-            try:
-                if 'novawfp_udp_proxy_manager' in globals() and novawfp_udp_proxy_manager:
-                    novawfp_udp_proxy_manager.stop()
-            except:
-                pass
-
-            try:
-                if 'novawfp_observer_manager' in globals() and novawfp_observer_manager:
-                    novawfp_observer_manager.stop()
-            except:
-                pass
-            
-            try:
-                if opera_proxy_manager:
-                    opera_proxy_manager.stop()
-            except:
-                pass
-            
-            # Save state
-            try:
-                state_to_save = {}
-                if main_geo: state_to_save["main_geometry"] = main_geo
-                if log_geo: state_to_save["log_size"] = log_geo
-                if state_to_save:
-                    save_window_state(**state_to_save)
-            except: pass
-            
-            try:
-                if dns_manager: dns_manager.save_cache()
-                save_visited_domains()
-                save_ip_history()
-                save_exclude_auto_checked()
-                flush_learning_data()
-            except: pass
-
-            try:
-                remove_nrpt_dns_unblock_on_exit(silent=False)
-            except: pass
-            
-            try:
-                queue_list = []
-                while not check_queue.empty():
-                    try: queue_list.append(check_queue.get_nowait())
-                    except: break
-                if queue_list:
-                    with open(PENDING_CHECKS_FILE, "w", encoding="utf-8") as f:
-                        json.dump(queue_list, f)
-            except: pass
-        
-        def _force_kill_all():
-            """Kill every child process. Fast, no waits."""
-            def _kill_python_script_markers(markers):
-                try:
-                    temp_dir = os.path.join(get_base_dir(), "temp")
-                    for pid_name in ["NovaWfpTcpProxy.pid", "NovaWfpUdpProxy.pid", "NovaDivertObserver.pid", "NovaDivertTcpProxy.pid", "NovaDivertUdpProxy.pid", "NovaDivertRedirect.pid"]:
-                        _terminate_helper_pid(os.path.join(temp_dir, pid_name))
-                    # The loop above leaves the default allowlist in place, and
-                    # that allowlist is python.exe and friends because every
-                    # helper used to be a script. The TLS terminator is a native
-                    # binary, so it has to name itself or it survives cleanup.
-                    _terminate_helper_pid(
-                        os.path.join(temp_dir, "NovaTlsTerminator.pid"),
-                        allowed_image_names=(TLS_TERMINATOR_FILENAME,),
-                    )
-                    with contextlib.suppress(Exception):
-                        os.remove(os.path.join(temp_dir, "tls_terminator.json"))
-                except:
-                    pass
-
-            def _wait_for_sc_stopped(service_name, timeout=5.0):
-                deadline = time.time() + max(1.0, float(timeout))
-                while time.time() < deadline:
-                    try:
-                        result = subprocess.run(
-                            ["sc", "query", service_name],
-                            capture_output=True,
-                            timeout=4,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
-                        )
-                        text = ((result.stdout or b"") + b"\n" + (result.stderr or b"")).decode("utf-8", errors="ignore").upper()
-                        if result.returncode != 0 and any(marker in text for marker in ["1060", "DOES NOT EXIST"]):
-                            return True
-                        if "STOPPED" in text or "1062" in text or "NOT STARTED" in text:
-                            return True
-                    except:
-                        pass
-                    time.sleep(0.25)
-                return False
-
-            for svc_name in [NOVA_WARP_SERVICE, "windivert"]:
-                try:
-                    subprocess.run(["sc", "stop", svc_name],
-                                   creationflags=subprocess.CREATE_NO_WINDOW,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-                except:
-                    pass
-                try:
-                    _wait_for_sc_stopped(svc_name, timeout=4.5)
-                except:
-                    pass
-
-            _kill_singbox_processes_best_effort()
-
-            for proc_name in [WINWS_FILENAME, "winws.exe", "winws_test.exe", "wireproxy-awg.exe",
-                              "nova-go.exe", "nova-xray.exe", "nova-tor.exe", "nova-lyrebird.exe",
-                              "opera-proxy.windows-amd64.exe", "opera-proxy.exe", "opera-proxy*",
-                              TLS_TERMINATOR_FILENAME, *_novawfp_service_image_names()]:
-                try:
-                    subprocess.run(["taskkill", "/F", "/IM", proc_name],
-                                   creationflags=subprocess.CREATE_NO_WINDOW,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-                except: pass
-            _kill_python_script_markers([
-                r"NovaWFP\proxy\tcp_proxy.py",
-                r"NovaWFP\proxy\udp_proxy.py",
-                r"NovaWFP/proxy/tcp_proxy.py",
-                r"NovaWFP/proxy/udp_proxy.py",
-                r"resources\NovaWFP\proxy\tcp_proxy.py",
-                r"resources\NovaWFP\proxy\udp_proxy.py",
-                r"resources/NovaWFP/proxy/tcp_proxy.py",
-                r"resources/NovaWFP/proxy/udp_proxy.py",
-                r"resources\NovaDivert\windivert_redirect.py",
-                r"resources\NovaDivert\windivert_observer.py",
-                r"resources/NovaDivert/windivert_redirect.py",
-                r"resources/NovaDivert/windivert_observer.py",
-            ])
-
-            time.sleep(0.2) # Даём ОС время закрыть дескрипторы файла после taskkill winws/warp
-
-            if process:
-                try:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                                   creationflags=subprocess.CREATE_NO_WINDOW,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-                except: pass
-
-            # Leave shared names as found: our warp-svc by path (the official client's keeps running),
-            # the WinDivert registration that points at our driver (other WinDivert programs install
-            # their own), a CloudflareWARP an older Nova took over (nova_foreign_services).
-            try: kill_images_in_dir(("warp-svc.exe", "warp-cli.exe"), get_bin_dir())
-            except: pass
-            try: delete_windivert_if_nova(get_bin_dir())
-            except: pass
-            try: release_legacy_warp_service(get_bin_dir())
-            except: pass
-        
-        # Run heavy cleanup in thread with HARD 5-second timeout
-        cleanup_thread = threading.Thread(target=_heavy_cleanup, daemon=True)
-        cleanup_thread.start()
-        cleanup_thread.join(timeout=5)
-        
-        # Force-kill all child processes (always, even if cleanup succeeded)
-        try: _force_kill_all()
-        except: pass
-
-        # Немедленно закрываем окно и выходим
-        try: root.destroy()
-        except: pass
-        os._exit(0)
+        threading.Thread(target=_exit_worker, name="NovaExit", daemon=True).start()
+        root.after(25, _poll_exit)
 
     # === HOT SWAP COOLDOWN ===
     _hot_swap_last_call = [0]  # Mutable container for closure
@@ -30216,9 +31515,9 @@ function FindProxyForURLEx(url, host) {{
         
         threading.Thread(target=_bg_tasks_worker, daemon=True).start()
 
-    _ROUND_RECT_IMG_CACHE = {}
-    _GRADIENT_PILL_IMG_CACHE = {}
-    _ROUND_OUTLINE_IMG_CACHE = {}
+    _ROUND_RECT_IMG_CACHE = nova_desktop_ui.ImageCache()
+    _GRADIENT_PILL_IMG_CACHE = nova_desktop_ui.ImageCache()
+    _ROUND_OUTLINE_IMG_CACHE = nova_desktop_ui.ImageCache()
 
     def create_round_rect_img(width, height, radius, color, alpha=255):
         """Генерирует изображение закругленного прямоугольника с поддержкой Alpha-канала"""
@@ -30327,30 +31626,123 @@ function FindProxyForURLEx(url, host) {{
         _ROUND_OUTLINE_IMG_CACHE[key] = rendered
         return rendered
 
+    def create_glow_img(width, height, radius, color, strength=0.46):
+        """Soft halo of `color` around a rounded plate: the hover look when the GPU background cannot light the
+        texture by itself (CPU fallback). Larger than the plate by a margin on every side, centred on it."""
+        from PIL import Image, ImageChops, ImageDraw, ImageTk, ImageFilter
+        width = int(width); height = int(height); radius = int(radius)
+        margin = max(6, round(14 * UI_SCALE))
+        key = ("glow2", width, height, radius, str(color), margin, int(strength * 100))
+        cached = _ROUND_OUTLINE_IMG_CACHE.get(key)
+        if cached is not None:
+            return cached
+        rgb = get_rgb(color)
+        size = (width + 2 * margin, height + 2 * margin)
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            (margin, margin, margin + width - 1, margin + height - 1), radius=max(1, radius), fill=255)
+        mask = mask.filter(ImageFilter.GaussianBlur(margin * 0.55))
+        alpha = mask.point(lambda value: int(value * strength))
+        # a thin outline of the same colour hugging the plate (the GPU path draws the same ring)
+        ring = Image.new("L", (size[0] * 3, size[1] * 3), 0)
+        thickness = max(1, round(1.5 * UI_SCALE)) * 3
+        ImageDraw.Draw(ring).rounded_rectangle(
+            ((margin - 1) * 3, (margin - 1) * 3, (margin + width) * 3, (margin + height) * 3),
+            radius=max(1, radius + 1) * 3, outline=235, width=thickness)
+        alpha = ImageChops.lighter(alpha, ring.resize(size, Image.Resampling.LANCZOS))
+        image = Image.new("RGBA", size, rgb + (0,))
+        image.putalpha(alpha)
+        rendered = ImageTk.PhotoImage(image)
+        _ROUND_OUTLINE_IMG_CACHE[key] = rendered
+        return rendered
+
+    def create_chevron_img(half_w, half_h, width, color):
+        """The «>» of a slot's next button as a smooth image: a Tk canvas line has no anti-aliasing and looked pixelated.
+        Drawn at 8x with round joins/caps and reduced by area (the transparent pixels carry the line colour, so no dark fringe)."""
+        from PIL import Image, ImageDraw, ImageTk
+        key = ("chevron", round(float(half_w) * 4), round(float(half_h) * 4), round(float(width) * 4), str(color))
+        cached = _ROUND_OUTLINE_IMG_CACHE.get(key)
+        if cached is not None:
+            return cached
+        k = 8
+        pad = int(width) + 2
+        w = int(2 * half_w) + 2 * pad + 2
+        h = int(2 * half_h) + 2 * pad + 2
+        rgb = get_rgb(color)
+        img = Image.new("RGBA", (w * k, h * k), rgb + (0,))
+        draw = ImageDraw.Draw(img)
+        cx, cy = w * k / 2.0, h * k / 2.0
+        pts = [(cx - half_w * k, cy - half_h * k), (cx + half_w * k, cy), (cx - half_w * k, cy + half_h * k)]
+        lw = max(1, round(width * k))
+        draw.line(pts, fill=rgb + (255,), width=lw, joint="curve")
+        r = lw / 2.0
+        for x, y in pts:
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=rgb + (255,))
+        rendered = ImageTk.PhotoImage(img.reduce(k))
+        _ROUND_OUTLINE_IMG_CACHE[key] = rendered
+        return rendered
+
+    def hover_text_color():
+        """Text colour of a hovered button: the theme accent, a touch lighter, so it reads on the glass plate and
+        stays deeper than the glow around it."""
+        return get_lighter_hex(SETTINGS_THEME["accent"], 0.10)
+
+    def bold_variant(font):
+        """Same size, heavier: the hovered caption (see nova_desktop_ui.bold_font)."""
+        try:
+            actual = tkfont.Font(root=root, font=font).actual()
+            return nova_desktop_ui.bold_font((actual["family"], actual["size"]))
+        except Exception:
+            return font
+
+    def glass_plate(key, rect, radius, tint=None):
+        """Tell the background scene where a button/indicator sits: it frosts the texture under it (D51)."""
+        scene = globals().get("main_scene")
+        if scene is not None:
+            with contextlib.suppress(Exception):
+                scene.set_plate(key, rect, radius, tint)
+
+    def glass_unplate(key):
+        scene = globals().get("main_scene")
+        if scene is not None:
+            with contextlib.suppress(Exception):
+                scene.remove_plate(key)
+
+    def glass_hover(on, rect=None, radius=0):
+        """Light the hovered plate on the GPU background. True when it did, so the caller shows no halo of its own."""
+        scene = globals().get("main_scene")
+        if scene is None:
+            return False
+        try:
+            return bool(scene.set_hot(rect if on else None, radius))
+        except Exception:
+            return False
+
     class RoundedButton:
         def __init__(self, canvas, x, y, width, height, radius, color, text, command=None, fg="#333333"):
             self.canvas = canvas
             self.command = command
             self.state_val = "normal"
             self.normal_color = color
-            self.disabled_color = "#E0E0E0"
+            self.disabled_color = SETTINGS_THEME["pill_off_bg"]
             self.width = width
             self.height = height
             self.radius = radius
             self.x = x
             self.y = y
             self.base_fg = fg
-            self.hover_fg = fg
-            self.normal_font = ("Segoe UI", 10, "bold")
-            self.hover_font = self.normal_font
+            self.hover_fg = hover_text_color()
+            self.normal_font = nova_appearance.font_roles(APPEARANCE["theme"])["action"]
+            self.hover_font = bold_variant(self.normal_font)
             
+            self._image_cache = {}
             self.bg_image = None # Ссылка для предотвращения GC
             self.bg_id = canvas.create_image(x, y, anchor="center")
             self.outline_image = None
             self.outline_id = canvas.create_image(x, y, anchor="center", state="hidden")
             self._update_image(color)
             
-            self.text_id = canvas.create_text(x, y, text=text, fill=fg, font=self.normal_font, tags="btn_text")
+            self.text_id = canvas.create_text(x, y, text=nova_desktop_ui.action_text(text), fill=fg, font=self.normal_font, tags="btn_text")
             
             for item in [self.bg_id, self.outline_id, self.text_id]:
                 canvas.tag_bind(item, "<Button-1>", self._on_click)
@@ -30358,50 +31750,105 @@ function FindProxyForURLEx(url, host) {{
                 canvas.tag_bind(item, "<Leave>", self._on_leave)
         
         def _update_image(self, color):
-            # Используем градиентную заливку с размытием краев (как у меток)
-            # center_alpha=170 (33% прозрачности)
-            self.bg_image = create_gradient_pill_img(self.width, self.height, self.radius, get_rgb(color), center_alpha=170)
+            key = (self.width, self.height, self.radius, color, OUTLINE_ACCENT_COLOR)
+            if key not in self._image_cache:
+                if len(self._image_cache) >= 8:
+                    self._image_cache.pop(next(iter(self._image_cache)))
+                self._image_cache[key] = (
+                    create_round_rect_img(self.width, self.height, self.radius, color, alpha=0),
+                    create_glow_img(self.width, self.height, self.radius, OUTLINE_ACCENT_COLOR))
+            self.bg_image, self.outline_image = self._image_cache[key]
+            self._sync_plate(color)
             self.canvas.itemconfig(self.bg_id, image=self.bg_image)
-            self.outline_image = create_round_outline_img(self.width, self.height, self.radius, OUTLINE_ACCENT_COLOR, thickness=2, alpha=240)
             self.canvas.itemconfig(self.outline_id, image=self.outline_image)
             self.canvas.tag_raise(self.outline_id, self.bg_id)
             if hasattr(self, "text_id"):
                 self.canvas.tag_raise(self.text_id, self.outline_id)
             
+        def _plate_geometry(self):
+            half_w, half_h = self.width / 2, self.height / 2
+            return (self.x - half_w, self.y - half_h, self.x + half_w, self.y + half_h)
+
+        def _sync_plate(self, color=None):
+            """The button is the same plain glass pill as every other button; only its lettering (accent) stands out."""
+            if getattr(self, "notice_id", None) is not None:
+                glass_unplate(("toggle", id(self)))
+                return
+            glass_plate(("toggle", id(self)), self._plate_geometry(), self.radius)
+
         def _on_click(self, event):
             if self.state_val == "normal" and self.command:
                 self.command()
         def _on_enter(self, event):
             if self.state_val == "normal":
                 self.canvas.config(cursor="hand2")
-                self.canvas.itemconfig(self.outline_id, state="normal")
+                lit = glass_hover(True, self._plate_geometry(), self.radius)
+                self.canvas.itemconfig(self.outline_id, state="hidden" if lit else "normal")
                 self.canvas.itemconfig(self.text_id, fill=self.hover_fg, font=self.hover_font)
         def _on_leave(self, event):
             self.canvas.config(cursor="")
+            glass_hover(False)
             self.canvas.itemconfig(self.outline_id, state="hidden")
-            self.canvas.itemconfig(self.text_id, fill=self.base_fg, font=self.normal_font)
+            self.canvas.itemconfig(self.text_id, fill=self.base_fg if self.state_val == "normal" else SETTINGS_THEME["muted"], font=self.normal_font)
+        def set_notice(self, text):
+            """Replace the button by a plain caption (a foreign VPN holds Nova); None puts it back. Tk thread."""
+            if not text:
+                if getattr(self, "notice_id", None) is None:
+                    return
+                self.canvas.delete(self.notice_id)
+                self.notice_id = None
+                for item in (self.bg_id, self.text_id):
+                    self.canvas.itemconfig(item, state="normal")
+                self._update_image(self.normal_color if self.state_val == "normal" else self.disabled_color)
+                return
+            for item in (self.bg_id, self.outline_id, self.text_id):
+                self.canvas.itemconfig(item, state="hidden")
+            glass_unplate(("toggle", id(self)))
+            font = nova_appearance.font_roles(APPEARANCE["theme"])["caption"]
+            if getattr(self, "notice_id", None) is None:
+                self.notice_id = self.canvas.create_text(
+                    self.x, self.y, text=text, fill=COLOR_TEXT_ERROR, font=font, justify="center",
+                    width=round(400 * UI_SCALE))
+            else:
+                self.canvas.itemconfig(self.notice_id, text=text)
+
         def config(self, **kwargs):
-            if "text" in kwargs: 
-                self.canvas.itemconfig(self.text_id, text=kwargs["text"])
-            if "state" in kwargs:
+            if "text" in kwargs:
+                self.canvas.itemconfig(self.text_id, text=nova_desktop_ui.action_text(kwargs["text"]))
+            if "state" in kwargs and kwargs["state"] != self.state_val:
                 self.state_val = kwargs["state"]
                 color = self.normal_color if self.state_val == "normal" else self.disabled_color
                 self._update_image(color)
-            if "bg" in kwargs:
+                self.canvas.itemconfig(self.text_id, fill=self.base_fg if self.state_val == "normal" else SETTINGS_THEME["muted"])
+            if "bg" in kwargs and kwargs["bg"] != self.normal_color:
                 self.normal_color = kwargs["bg"]
                 if self.state_val == "normal":
                     self._update_image(self.normal_color)
+            if "fg" in kwargs:
+                self.base_fg = kwargs["fg"]
+                self.hover_fg = hover_text_color()
+                self.canvas.itemconfig(self.text_id, fill=self.base_fg if self.state_val == "normal" else SETTINGS_THEME["muted"])
+
+        def move_to(self, x, y):
+            self.x, self.y = x, y
+            for item in (self.bg_id, self.outline_id, self.text_id):
+                self.canvas.coords(item, x, y)
+            self._sync_plate(self.normal_color if self.state_val == "normal" else self.disabled_color)
+
         def configure(self, **kwargs): self.config(**kwargs)
 
     class CanvasLabel:
-        def __init__(self, canvas, x, y, text, font, fg="black", anchor="center", bg_color=None, spacing=2, outline_color="black", outline_width=1):
+        def __init__(self, canvas, x, y, text, font, fg="black", anchor="center", bg_color=None, spacing=0, outline_color="black", outline_width=1, formatter=None, zone=None, glow=False):
             self.canvas = canvas
+            self.glow = glow      # soft halo in the text colour, like the status caption
+            self.zone = zone      # glass zone of the main window: the folded glass hugs this text (NOVA toggle)
             self.fg = fg
             self.bg_color = bg_color
             self.visible = True
             self.padding_x = 10
             self.padding_y = 4
             self.spacing = spacing
+            self.formatter = formatter
             self.outline_color = outline_color
             self.outline_width = outline_width
             self.x = x
@@ -30420,46 +31867,49 @@ function FindProxyForURLEx(url, host) {{
             self.bg_id = canvas.create_image(x, y, anchor="center") # Placeholder
             self.bg_image = None
             self.text_items = []
-            
+            self.glow_id = canvas.create_image(x, y, anchor="center", state="hidden")
+            self.glow_image = None
+            self._glow_key = None
+
             self._draw_text()
             self._draw_bg()
             
         def _draw_text(self):
-            for i in self.text_items: self.canvas.delete(i)
+            for item in self.text_items:
+                self.canvas.delete(item)
             self.text_items = []
-            
-            if not self.text_val: return
-            
-            char_widths = [self.tk_font.measure(c) for c in self.text_val]
-            total_width = sum(char_widths) + self.spacing * (len(self.text_val) - 1)
-            
-            if self.anchor == "center": cur_x = self.x - total_width / 2
-            elif self.anchor in ["e", "se", "ne"]: cur_x = self.x - total_width
-            else: cur_x = self.x
-            
-            for i, char in enumerate(self.text_val):
-                w = char_widths[i]
-                center_x = cur_x + w / 2
-                
-                y_off = 0
-                if char == ":":
-                    y_off = -1
-                
-                if self.outline_color and self.outline_width > 0:
-                    for dx in range(-self.outline_width, self.outline_width + 1):
-                        for dy in range(-self.outline_width, self.outline_width + 1):
-                            if dx == 0 and dy == 0: continue
-                            oid = self.canvas.create_text(center_x + dx, self.y + dy + y_off, text=char, font=self.font_spec, fill=self.outline_color, anchor="center")
-                            self.text_items.append(oid)
-
-                tid = self.canvas.create_text(center_x, self.y + y_off, text=char, font=self.font_spec, fill=self.fg, anchor="center")
-                self.text_items.append(tid)
-                
-                cur_x += w + self.spacing
-            
+            if not self.text_val:
+                self.canvas.itemconfigure(self.glow_id, state="hidden")
+                return
+            self._rendered_font = self.font_spec
+            text = self.formatter(self.text_val) if self.formatter is not None else self.text_val
+            is_status = self.formatter is nova_desktop_ui.status_text
+            if is_status:
+                text = nova_desktop_ui.status_caption(text)   # neon tube: capitals, tracked
+            width = max(self.canvas.winfo_width(), self.canvas.winfo_reqwidth()) - round(48 * UI_SCALE)
+            text = nova_desktop_ui.fit_caption(text, width, self.tk_font.measure)
+            anchor = "e" if self.anchor in ("e", "se", "ne") else "w" if self.anchor in ("w", "sw", "nw") else "center"
+            self.text_items.append(self.canvas.create_text(
+                self.x, self.y, text=text, font=self.font_spec,
+                fill=nova_desktop_ui.tube_core(self.fg) if is_status else self.fg, anchor=anchor,
+                tags=("zone_" + self.zone,) if self.zone else ()))
+            self._zone_changed()
+            if self.formatter is nova_desktop_ui.status_text or self.glow:
+                pixels = abs(self.font_spec[1]) if self.font_spec[1] < 0 else self.font_spec[1] * float(self.canvas.tk.call("tk", "scaling"))
+                key = (text, pixels, self.fg)
+                if key != self._glow_key:
+                    self.glow_image = ImageTk.PhotoImage(nova_desktop_ui.status_glow(text, pixels, self.fg), master=self.canvas)
+                    self._glow_key = key
+                bounds = self.canvas.bbox(self.text_items[0])
+                self.canvas.coords(self.glow_id, (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+                self.canvas.itemconfigure(self.glow_id, image=self.glow_image, state="normal")
+                self.canvas.tag_lower(self.glow_id, self.text_items[0])
             self._apply_bindings()
 
         def _draw_bg(self):
+            if self.bg_color is None:
+                self.canvas.itemconfig(self.bg_id, state="hidden")
+                return
             if not self.text_items:
                 self.canvas.itemconfig(self.bg_id, state="hidden")
                 return
@@ -30490,13 +31940,27 @@ function FindProxyForURLEx(url, host) {{
                 self.canvas.tag_lower(self.bg_id, self.text_items[0])
 
         def config(self, **kwargs):
-            redraw = False
-            if "text" in kwargs:
+            # Autoconnect off and ПОДКЛЮЧИТЬ not pressed: the VPN comes up quietly, the label stays «ready».
+            if (self.formatter is nova_desktop_ui.status_text and globals().get("routing_held", False)
+                    and kwargs.get("text") in ("ПОДКЛЮЧЕНИЕ", "ЗАПУСК . . .", "Запуск...")):
+                kwargs["text"] = "ГОТОВ К ЗАПУСКУ"
+                kwargs["fg"] = "#cccccc"
+            redraw = self.font_spec != getattr(self, "_rendered_font", None)
+            if "text" in kwargs and self.text_val != kwargs["text"]:
                 self.text_val = kwargs["text"]
                 redraw = True
-            if "fg" in kwargs:
+            if "fg" in kwargs and self.fg != kwargs["fg"]:
                 self.fg = kwargs["fg"]
                 redraw = True
+            if self.formatter is nova_desktop_ui.status_text:
+                scene = globals().get("main_scene")
+                if scene is not None:
+                    tracker = globals().get("_connection_tracker")
+                    if tracker is None:
+                        tracker = globals()["_connection_tracker"] = nova_desktop_ui.ConnectionStateTracker(
+                            held=lambda: bool(globals().get("routing_held", False)))
+                    scene.state_resolver = tracker.current
+                    scene.set_connection_state(tracker.update(self.text_val))
             
             if redraw:
                 self._draw_text()
@@ -30532,11 +31996,21 @@ function FindProxyForURLEx(url, host) {{
                 self.canvas.itemconfig(self.bg_id, state=state)
             except:
                 pass
+            if self.glow_image is not None:
+                self.canvas.itemconfig(self.glow_id, state=state)
             for item in self.text_items:
                 try:
                     self.canvas.itemconfig(item, state=state)
                 except:
                     pass
+            self._zone_changed()
+
+        def _zone_changed(self):
+            if self.zone:
+                scene = globals().get("main_scene")
+                if scene is not None:
+                    with contextlib.suppress(Exception):
+                        scene.zone_changed()
 
         def pack(self, **kwargs): pass
 
@@ -30569,6 +32043,26 @@ function FindProxyForURLEx(url, host) {{
             self._hover_outline_id = canvas.create_image(x, y, anchor="center", state="hidden")
             self._hover_outline_image = None
             self._pressed_index = None
+            # Glass plates (D51): the background scene frosts the texture under these rectangles.
+            self._plate_specs = []
+            self._plate_keys = set()
+            self._seg_fonts = {}
+            # Button mode (the two VPN slots on the main window): equal outlined buttons at fixed
+            # centres, a font that shrinks to fit, and a «>» button that moves on to the next profile.
+            self.button_width = 0
+            self.button_centers = (0, 0)
+            self._button_height = 0
+            self.next_centers = (0, 0)
+            self.next_width = 0
+            self._next_parts = {}
+            self._next_hover = None
+            self._pending_raw = []
+            self._busy = {}
+            self._busy_items = {}
+            self._busy_after = None
+            self._next_handler = None
+            self._next_pressed = None
+            self._font_cache = {}
             canvas.tag_bind(self.bg_id, "<Motion>", self._on_bg_motion)
             canvas.tag_bind(self.bg_id, "<Leave>", lambda e: self._set_hover(None))
             canvas.tag_bind(self.bg_id, "<ButtonPress-1>", self._on_bg_press)
@@ -30587,8 +32081,20 @@ function FindProxyForURLEx(url, host) {{
                     pass
             self.text_items = []
 
+        def _sync_plates(self):
+            """Register the plates of what is on screen now; drop the ones that went away or are hidden."""
+            keep = set()
+            if self.visible and self.text_items:
+                for key, rect, radius in self._plate_specs:
+                    glass_plate(key, rect, radius)
+                    keep.add(key)
+            for key in self._plate_keys - keep:
+                glass_unplate(key)
+            self._plate_keys = keep
+
         def _draw_bg(self):
             if not self.text_items:
+                self._plate_specs = []
                 self.canvas.itemconfig(self.bg_id, state="hidden")
                 return
 
@@ -30601,12 +32107,13 @@ function FindProxyForURLEx(url, host) {{
                 y2 = max(y2, by2)
 
             w = max(1, int(round((x2 - x1) + self.padding_x * 2)))
-            h = max(1, int(round((y2 - y1) + self.padding_y * 2)))
+            h = max(1, int(round((y2 - y1) + self.padding_y * 2)), round(32 * UI_SCALE))
             r = max(1, int(round(h / 2)))
-            self.bg_image = create_gradient_pill_img(w, h, r, get_darker_rgb(self.bg_color), center_alpha=128)
+            self.bg_image = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
 
             cx = x1 + (x2 - x1) / 2
             cy = y1 + (y2 - y1) / 2
+            self._plate_specs = [(("pill", id(self)), (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), r)]
             self.canvas.coords(self.bg_id, cx, cy)
             self.canvas.itemconfig(self.bg_id, image=self.bg_image, state="normal")
             self.canvas.tag_lower(self.bg_id, self.text_items[0])
@@ -30725,15 +32232,23 @@ function FindProxyForURLEx(url, host) {{
                 if seg_index >= len(self.segments):
                     break
                 color = self.segments[seg_index][1]
-                if self._gradient_stops(color):
-                    continue
-                fill = get_lighter_hex(color, 0.35) if seg_index == index else color
+                gradient = bool(self._gradient_stops(color))     # letters of a gradient keep their own colours, only the weight changes
+                hovered = seg_index == index
+                fill = hover_text_color() if hovered else color
                 for item_id in items:
                     try:
-                        self.canvas.itemconfig(item_id, fill=fill)
+                        base = self._seg_fonts.get(item_id)
+                        if base is None:
+                            base = self._seg_fonts[item_id] = self.canvas.itemcget(item_id, "font")
+                        font = bold_variant(base) if hovered else base
+                        if gradient:
+                            self.canvas.itemconfig(item_id, font=font)
+                        else:
+                            self.canvas.itemconfig(item_id, fill=fill, font=font)
                     except Exception:
                         pass
             if index is None or index >= len(self._segment_spans) or not self.visible:
+                glass_hover(False)
                 try:
                     self.canvas.itemconfig(self._hover_outline_id, state="hidden")
                 except Exception:
@@ -30742,39 +32257,89 @@ function FindProxyForURLEx(url, host) {{
             x1, x2 = self._segment_spans[index]
             height = int(round(self.tk_font.metrics("linespace") + self.padding_y * 2))
             width = max(1, int(round((x2 - x1) + self.padding_x)))
+            centre, middle = x1 + (x2 - x1) / 2.0, self.y
+            if self.button_width and index < 2:
+                height = self._button_height
+                width = int(self.button_width)
+            elif self._plate_specs:
+                # The indicator's own plate decides where the light goes (its centre is not always self.y).
+                # A single-segment indicator is lit as a whole, otherwise the glow reads as a second, smaller border.
+                _, (p_left, p_top, p_right, p_bottom), _ = self._plate_specs[0]
+                height = int(round(p_bottom - p_top))
+                middle = (p_top + p_bottom) / 2.0
+                left, right = p_left, p_right
+                if len(self._segment_spans) > 1:
+                    left, right = max(p_left, x1 - self.padding_x / 2.0), min(p_right, x2 + self.padding_x / 2.0)
+                width, centre = max(1, int(round(right - left))), (left + right) / 2.0
             radius = max(1, height // 2)
             try:
-                self._hover_outline_image = create_round_outline_img(
-                    width, height, radius, OUTLINE_ACCENT_COLOR, thickness=2, alpha=230)
-                self.canvas.coords(self._hover_outline_id, x1 + (x2 - x1) / 2.0, self.y)
-                self.canvas.itemconfig(self._hover_outline_id, image=self._hover_outline_image, state="normal")
+                lit = glass_hover(True, (centre - width / 2, middle - height / 2, centre + width / 2,
+                                         middle + height / 2), radius)
+                self._hover_outline_image = create_glow_img(width, height, radius, OUTLINE_ACCENT_COLOR)
+                self.canvas.coords(self._hover_outline_id, centre, middle)
+                self.canvas.itemconfig(self._hover_outline_id, image=self._hover_outline_image,
+                                       state="hidden" if lit else "normal")
                 self.canvas.tag_raise(self._hover_outline_id, self.bg_id)
             except Exception:
                 pass
 
         def _redraw(self):
             self._clear_text()
+            self._seg_fonts = {}
             self._segment_items = []
             self._segment_spans = []
             if not self.segments:
+                self._plate_specs = []
+                self._sync_plates()
                 self.canvas.itemconfig(self.bg_id, state="hidden")
                 with contextlib.suppress(Exception):
                     self.canvas.itemconfig(self._hover_outline_id, state="hidden")
                 return
 
+            if self.button_width and getattr(self, "slot_width", 0):
+                self._redraw_buttons()
+                return
+
             # Ширина градиентного сегмента считается суммой букв, а не
             # measure() всей строки: рисуется он тоже буквами, и разойдись эти
             # два числа - подложка встала бы мимо текста.
+            segments = list(self.segments)
+            slot_width = getattr(self, "slot_width", 0)
+            if slot_width:
+                limit = slot_width / 2 - 24 * UI_SCALE
+                fitted = []
+                for text, color in segments:
+                    text = nova_desktop_ui.fit_caption(text, limit, self.tk_font.measure)
+                    fitted.append((text, color))
+                segments = fitted
+            # A leading emoji is drawn by itself in the emoji face: inside the text it falls back to a
+            # symbol font and comes out a speck next to the capitals (probed in a bare Tk window).
+            leads = []
+            stripped = []
+            for text, color in segments:
+                lead = ""
+                if text and ord(text[0]) >= 0x1F300:
+                    lead, text = text[0], text[1:].lstrip()
+                leads.append(lead)
+                stripped.append((text, color))
+            segments = stripped
+            emoji_font = None
+            lead_widths = [0] * len(leads)
+            if any(leads):
+                emoji_font = ("Segoe UI Emoji", int(round(abs(self.font_spec[1] if len(self.font_spec) > 1 else 9) * 1.3)))
+                emoji_measure = tkfont.Font(font=emoji_font).measure
+                space_w = self.tk_font.measure(" ")
+                lead_widths = [emoji_measure(lead) + space_w if lead else 0 for lead in leads]
             widths = []
             char_widths = []
-            for text, color in self.segments:
+            for index, (text, color) in enumerate(segments):
                 if self._gradient_stops(color):
                     chars = [self.tk_font.measure(char) for char in text]
                     char_widths.append(chars)
-                    widths.append(sum(chars))
+                    widths.append(lead_widths[index] + sum(chars))
                 else:
                     char_widths.append(None)
-                    widths.append(self.tk_font.measure(text))
+                    widths.append(lead_widths[index] + self.tk_font.measure(text))
             total_width = sum(widths) + self.gap * max(0, len(widths) - 1)
 
             if self.anchor == "center":
@@ -30784,17 +32349,34 @@ function FindProxyForURLEx(url, host) {{
             else:
                 cur_x = self.x
 
-            for index, (text, color) in enumerate(self.segments):
+            for index, (text, color) in enumerate(segments):
                 seg_width = widths[index]
+                slot_width = getattr(self, "slot_width", 0)
+                item_y = self.y
+                if slot_width:
+                    if index < 2:
+                        cur_x = self.x + slot_width * (index + 0.5) / 2 - seg_width / 2
+                    else:
+                        cur_x = self.x + slot_width / 2 - seg_width / 2
+                        item_y += round(24 * UI_SCALE)
                 stops = self._gradient_stops(color)
                 seg_items = []
+                text_x = cur_x + lead_widths[index]
+                text_w = seg_width - lead_widths[index]
+                if leads[index]:
+                    # Not in seg_items: the hover weight change would swap the emoji face for a text one.
+                    lead_id = self.canvas.create_text(
+                        cur_x, item_y, text=leads[index], font=emoji_font,
+                        fill=stops[0][1] if stops else color, anchor="w")
+                    self.text_items.append(lead_id)
+                    self._bind_segment_item(lead_id, index)
                 if stops:
-                    char_x = cur_x
+                    char_x = text_x
                     for char, char_w in zip(text, char_widths[index]):
-                        share = ((char_x - cur_x) + char_w / 2.0) / float(max(1, seg_width))
+                        share = ((char_x - text_x) + char_w / 2.0) / float(max(1, text_w))
                         item_id = self.canvas.create_text(
                             char_x + char_w / 2.0,
-                            self.y,
+                            item_y,
                             text=char,
                             font=self.font_spec,
                             fill=self._sample_gradient(stops, share),
@@ -30805,8 +32387,8 @@ function FindProxyForURLEx(url, host) {{
                         char_x += char_w
                 else:
                     item_id = self.canvas.create_text(
-                        cur_x + seg_width / 2,
-                        self.y,
+                        text_x + text_w / 2,
+                        item_y,
                         text=text,
                         font=self.font_spec,
                         fill=color,
@@ -30828,14 +32410,255 @@ function FindProxyForURLEx(url, host) {{
                     self.canvas.configure(cursor="")
             self._paint_hover()
 
+        def set_next_handler(self, handler):
+            """handler(slot_key) for the «>» button right of each slot button; None removes them."""
+            self._next_handler = handler
+            self._redraw()
+
+        def _fitted_font(self, text, max_px):
+            """Largest font (down to 7 pt) in which `text` fits `max_px`; the caption is cut as a last resort."""
+            family, size = self.font_spec[0], int(self.font_spec[1])
+            weight = "bold" if "bold" in self.font_spec else "normal"
+            for pt in range(size, 6, -1):
+                font = self._font_cache.get((family, pt, weight))
+                if font is None:
+                    font = self._font_cache[(family, pt, weight)] = tkfont.Font(
+                        family=family, size=pt, weight=weight)
+                if font.measure(text) <= max_px:
+                    return (family, pt, "bold") if weight == "bold" else (family, pt), text
+            return (family, 7), nova_desktop_ui.fit_caption(text, max_px, font.measure)
+
+        def _redraw_buttons(self):
+            scale = UI_SCALE
+            bw = int(self.button_width)
+            bh = max(int(self.tk_font.metrics("linespace") + 2 * self.padding_y + 4 * scale), round(32 * scale))
+            self._button_height = bh
+            radius = max(1, bh // 2)
+            border = SETTINGS_THEME["border"]
+            accent = SETTINGS_THEME.get("accent", border)
+            pad = round(10 * scale)
+
+            def add_button(cx, cy, w, tag_index):
+                fill = create_round_rect_img(w, bh, radius, self.bg_color, alpha=0)
+                line = create_round_rect_img(w, bh, radius, self.bg_color, alpha=0)
+                self._plate_specs.append((("pillbtn", id(self), round(cx)),
+                                          (cx - w / 2, cy - bh / 2, cx + w / 2, cy + bh / 2), radius))
+                images = (fill, line)
+                ids = []
+                for image in images:
+                    item = self.canvas.create_image(cx, cy, image=image, anchor="center")
+                    ids.append(item)
+                    self.text_items.append(item)
+                self._button_images.extend(images)
+                return ids
+
+            self._button_images = []
+            self._next_parts = {}
+            self._plate_specs = []
+            keyed = list(self.segments[:2])
+            for index, (text, color) in enumerate(keyed):
+                cx = self.button_centers[index]
+                ids = add_button(cx, self.y, bw, index)
+                font, shown = self._fitted_font(text, bw - 2 * pad)
+                if self._gradient_stops(color):
+                    color = color[0][1]
+                item_id = self.canvas.create_text(cx, self.y, text=shown, font=font, fill=color, anchor="center")
+                self.text_items.append(item_id)
+                self._segment_items.append([item_id])
+                self._segment_spans.append((cx - bw / 2, cx + bw / 2))
+                for item in ids + [item_id]:
+                    self._bind_segment_item(item, index)
+            # Anything beyond the two slots (the browsers' Tor) is plain text under them.
+            for index, (text, color) in enumerate(self.segments[2:], start=2):
+                mid = (self.button_centers[0] + self.button_centers[1]) / 2
+                item_id = self.canvas.create_text(mid, self.y + round(24 * scale), text=text, font=self.font_spec,
+                                                  fill=color if not self._gradient_stops(color) else color[0][1],
+                                                  anchor="center")
+                self.text_items.append(item_id)
+                self._segment_items.append([item_id])
+                self._segment_spans.append((mid, mid))
+            if callable(self._next_handler) and not self._animating:
+                nw = int(self.next_width)
+                for index in range(len(keyed)):
+                    cx = self.next_centers[index]
+                    ids = add_button(cx, self.y, nw, None)
+                    half_h, half_w = bh * 0.20, bh * 0.11
+                    chevron_img = create_chevron_img(half_w, half_h, max(2, round(2 * scale)), accent)
+                    self._button_images.append(chevron_img)
+                    chevron = self.canvas.create_image(cx, self.y, image=chevron_img, anchor="center")
+                    self.text_items.append(chevron)
+                    self._next_parts[index] = {
+                        "fill": ids[0], "line": ids[1], "chevron": chevron, "cx": cx, "w": nw, "h": bh,
+                        "r": radius, "geom": (half_w, half_h)}
+                    for item in ids + [chevron]:
+                        self.canvas.tag_bind(item, "<Enter>", lambda e, i=index: self._next_enter(i))
+                        self.canvas.tag_bind(item, "<Leave>", lambda e, i=index: self._next_leave(i))
+                        self.canvas.tag_bind(item, "<ButtonPress-1>", lambda e, i=index: self._on_next_press(e, i))
+                        self.canvas.tag_bind(item, "<ButtonRelease-1>", lambda e, i=index: self._on_next_release(e, i))
+            self.canvas.itemconfig(self.bg_id, state="hidden")
+            self.set_visible(self.visible)
+            if self._hover_index is not None and not self._clickable(self._hover_index):
+                self._hover_index = None
+                with contextlib.suppress(Exception):
+                    self.canvas.configure(cursor="")
+            self._paint_hover()
+
+        def _next_look(self, index, state):
+            """state: 'normal', 'pressed' (accent frame, tinted fill, chevron nudged) or 'flash'."""
+            part = self._next_parts.get(index)
+            if not part:
+                return
+            border = SETTINGS_THEME["border"]
+            accent = SETTINGS_THEME.get("accent", border)
+            w, h, r = part["w"], part["h"], part["r"]
+            try:
+                if state == "pressed":
+                    tint = get_lighter_hex(self.bg_color, 0.18)
+                    fill = create_round_rect_img(w, h, r, tint, alpha=0)
+                    line = create_round_outline_img(w, h, r, accent, thickness=2, alpha=255)
+                    dx = dy = 1
+                elif state == "hover":
+                    tint = get_lighter_hex(self.bg_color, 0.08)
+                    fill = create_round_rect_img(w, h, r, tint, alpha=0)
+                    lit = glass_hover(True, (part["cx"] - w / 2, self.y - h / 2, part["cx"] + w / 2,
+                                             self.y + h / 2), r)
+                    line = (create_round_rect_img(w, h, r, tint, alpha=0) if lit
+                            else create_glow_img(w, h, r, OUTLINE_ACCENT_COLOR))
+                    dx = dy = 0
+                elif state == "flash":
+                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+                    line = create_round_outline_img(w, h, r, get_lighter_hex(accent, 0.35), thickness=2, alpha=200)
+                    dx = dy = 0
+                else:
+                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+                    line = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+                    dx = dy = 0
+                self._button_images.extend((fill, line))
+                self.canvas.itemconfig(part["fill"], image=fill)
+                self.canvas.itemconfig(part["line"], image=line)
+                half_w, half_h = part["geom"]
+                cx, cy = part["cx"] + dx, self.y + dy
+                chevron_img = create_chevron_img(
+                    half_w, half_h, max(2, round(2 * UI_SCALE)) + (1 if state == "pressed" else 0),
+                    get_lighter_hex(accent, 0.35) if state in ("hover", "pressed", "flash") else accent)
+                self._button_images.append(chevron_img)
+                self.canvas.coords(part["chevron"], cx, cy)
+                self.canvas.itemconfig(part["chevron"], image=chevron_img)
+            except Exception:
+                pass
+
+        def _next_enter(self, index):
+            self._next_hover = index
+            with contextlib.suppress(Exception):
+                self.canvas.configure(cursor="hand2")
+            if self._next_pressed is None:
+                self._next_look(index, "hover")
+
+        def _next_leave(self, index):
+            if self._next_hover == index:
+                self._next_hover = None
+            with contextlib.suppress(Exception):
+                self.canvas.configure(cursor="")
+            self._next_pressed = None if self._next_pressed == index else self._next_pressed
+            glass_hover(False)
+            self._next_look(index, "normal")
+
+        def set_busy(self, slot_key, busy):
+            """A sweeping bar under the slot's button and «>» while that slot is switching."""
+            index = {"primary": 0, "secondary": 1}.get(slot_key)
+            if index is None:
+                return
+            if busy:
+                self._busy[index] = 0.0
+                self.set_regions(self._pending_raw)
+                if self._busy_after is None:
+                    self._busy_tick()
+                return
+            self._busy.pop(index, None)
+            self.set_regions(self._pending_raw)
+            for item in self._busy_items.pop(index, ()):
+                with contextlib.suppress(Exception):
+                    self.canvas.delete(item)
+            if not self._busy and self._busy_after is not None:
+                with contextlib.suppress(Exception):
+                    self.canvas.after_cancel(self._busy_after)
+                self._busy_after = None
+
+        def _busy_tick(self):
+            self._busy_after = None
+            if not self._busy:
+                return
+            try:
+                self._busy_step()
+            except Exception as error:
+                safe_trace(f"[UI] busy bar step failed: {error}")
+            if self._busy and self._busy_after is None:
+                with contextlib.suppress(Exception):
+                    self._busy_after = self.canvas.after(33, self._busy_tick)
+
+        def _busy_step(self):
+            accent = SETTINGS_THEME.get("accent", SETTINGS_THEME["border"])
+            track_color = SETTINGS_THEME["border"]
+            bw = int(self.button_width)
+            bh = self._button_height or int(self.tk_font.metrics("linespace") + 2 * self.padding_y)
+            y = self.y + bh / 2 + round(5 * UI_SCALE)
+            for index in list(self._busy):
+                left = self.button_centers[index] - bw / 2
+                right = self.next_centers[index] + int(self.next_width) / 2
+                span = right - left
+                phase = (self._busy[index] + 0.045) % 1.0
+                self._busy[index] = phase
+                # Ping-pong: 0..1..0, a bar a third of the track long.
+                pos = 1.0 - abs(2.0 * phase - 1.0)
+                seg = span / 3.0
+                x1 = left + (span - seg) * pos
+                items = self._busy_items.get(index)
+                if items and not self.canvas.find_withtag(items[1]):
+                    items = None
+                if not items:
+                    track = self.canvas.create_line(left, y, right, y, fill=track_color, width=2, capstyle="round")
+                    bar = self.canvas.create_line(x1, y, x1 + seg, y, fill=accent, width=3, capstyle="round")
+                    items = self._busy_items[index] = (track, bar)
+                self.canvas.coords(items[0], left, y, right, y)
+                self.canvas.coords(items[1], x1, y, x1 + seg, y)
+                self.canvas.tag_raise(items[0])
+                self.canvas.tag_raise(items[1])
+
+        def _on_next_press(self, event, index):
+            self._next_pressed = index
+            self._next_look(index, "pressed")
+            return "break"
+
+        def _on_next_release(self, event, index):
+            pressed, self._next_pressed = self._next_pressed, None
+            self._next_look(index, "flash")
+            with contextlib.suppress(Exception):
+                self.canvas.after(160, lambda i=index: self._next_look(
+                    i, "hover" if self._next_hover == i else "normal"))
+            if pressed == index and callable(self._next_handler):
+                try:
+                    self._next_handler(("primary", "secondary")[index])
+                except Exception:
+                    pass
+            return "break"
+
         def set_regions(self, segments):
             """Segments are (text, color) or (text, color, key); a key makes the segment clickable."""
             normalized = []
             keys = []
-            for segment in segments or []:
+            self._pending_raw = list(segments or [])
+            for position, segment in enumerate(segments or []):
                 text, color = segment[0], segment[1]
                 key = str(segment[2] or "") if len(segment) > 2 else ""
+                if position in self._busy and key in ("primary", "secondary"):
+                    # The slot is switching: it is not the profile the text names any more.
+                    text = str(text or "").rstrip(".… ") + "…"
+                    color = "#777777"
                 text_s = str(text or "").strip()
+                if text_s.endswith("..."):
+                    text_s = text_s[:-3] + "…"
+                if color == "#777777":
+                    color = SETTINGS_THEME["muted"]
                 if not text_s:
                     continue
                 stops = self._gradient_stops(color)
@@ -30867,7 +32690,7 @@ function FindProxyForURLEx(url, host) {{
             self.visible = bool(visible)
             state = "normal" if self.visible and self.text_items else "hidden"
             try:
-                self.canvas.itemconfig(self.bg_id, state=state)
+                self.canvas.itemconfig(self.bg_id, state="hidden" if self.button_width else state)
             except:
                 pass
             for item in self.text_items:
@@ -30878,6 +32701,7 @@ function FindProxyForURLEx(url, host) {{
             if state == "hidden":
                 with contextlib.suppress(Exception):
                     self.canvas.itemconfig(self._hover_outline_id, state="hidden")
+            self._sync_plates()
 
         def start_animation(self, labels):
             self.stop_animation()
@@ -30924,11 +32748,12 @@ function FindProxyForURLEx(url, host) {{
         def pack(self, **kwargs): pass
 
     class CanvasButton:
-        def __init__(self, canvas, x, y, text, font, command, anchor="se", fg="#555555", bg_color=None):
+        def __init__(self, canvas, x, y, text, font, command, anchor="se", fg="#555555", bg_color=None, icon=None):
             self.canvas = canvas
+            self.x, self.y, self.anchor = x, y, anchor
             self.command = command
             self.fg = fg
-            self.hover_fg = get_lighter_hex(fg, 0.28)
+            self.hover_fg = hover_text_color()
             self.bg_color = bg_color
             self._last_invoke_ts = 0.0
             self._pressed = False
@@ -30937,7 +32762,20 @@ function FindProxyForURLEx(url, host) {{
             self.base_font = tuple(font)
             font_family = self.base_font[0]
             font_size = self.base_font[1] if len(self.base_font) > 1 else 9
-            self.hover_font = (font_family, font_size, "bold")
+            self.hover_font = bold_variant(self.base_font)
+            self.icon_id = None
+            self._hovered = False
+            self._rest_cx = None
+            # A leading emoji ("🎨 Оформление") is drawn as its own item: inside the text it falls back
+            # to a symbol font and comes out smaller than the capitals next to it.
+            if not icon:
+                lead = re.match(r"^([\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF])\ufe0f?\s+(.+)$", str(text), re.S)
+                if lead:
+                    icon, text = lead.group(1), lead.group(2)
+            if icon:
+                # Emoji sized to the capital letters of the caption (about 1.3x the text point size).
+                emoji_size = int(round(font_size * 1.3)) if isinstance(font_size, (int, float)) and font_size else 12
+                self.icon_id = canvas.create_text(x, y, text=icon, font=("Segoe UI Emoji", emoji_size), fill=fg, anchor="w")
             self.text_id = canvas.create_text(x, y, text=text, font=self.base_font, fill=fg, anchor=anchor)
             self.bg_id = canvas.create_image(x, y, anchor="center")
             self.outline_id = canvas.create_image(x, y, anchor="center", state="hidden")
@@ -30949,6 +32787,11 @@ function FindProxyForURLEx(url, host) {{
             self.canvas.tag_bind(self.text_id, "<ButtonRelease-1>", self._on_release)
             self.canvas.tag_bind(self.text_id, "<Enter>", lambda e: self._set_hover(True))
             self.canvas.tag_bind(self.text_id, "<Leave>", lambda e: self._set_hover(False))
+            if self.icon_id is not None:
+                self.canvas.tag_bind(self.icon_id, "<ButtonPress-1>", self._on_press)
+                self.canvas.tag_bind(self.icon_id, "<ButtonRelease-1>", self._on_release)
+                self.canvas.tag_bind(self.icon_id, "<Enter>", lambda e: self._set_hover(True))
+                self.canvas.tag_bind(self.icon_id, "<Leave>", lambda e: self._set_hover(False))
 
         def _on_press(self, event=None):
             self._pressed = True
@@ -30972,19 +32815,41 @@ function FindProxyForURLEx(url, host) {{
         def _draw_bg(self):
             bbox = self.canvas.bbox(self.text_id)
             if not bbox: return
+            if self.icon_id is not None:
+                icon_box = self.canvas.bbox(self.icon_id)
+                icon_width = icon_box[2] - icon_box[0]
+                text_width = bbox[2] - bbox[0]
+                gap = round(6 * UI_SCALE)
+                total_width = icon_width + gap + text_width
+                left = self.x - total_width / 2
+                if self.anchor in ("w", "nw", "sw"):
+                    left = self.x
+                elif self.anchor in ("e", "ne", "se"):
+                    left = self.x - total_width
+                self.canvas.itemconfig(self.text_id, anchor="w")
+                self.canvas.coords(self.icon_id, left, self.y)
+                self.canvas.coords(self.text_id, left + icon_width + gap, self.y)
+                bbox = self.canvas.bbox(self.icon_id, self.text_id)
             x1, y1, x2, y2 = bbox
             
-            w = (x2 - x1) + self.padding_x * 2
-            h = (y2 - y1) + self.padding_y * 2
+            w = max((x2 - x1) + self.padding_x * 2, getattr(self, "minimum_width", 0))
+            h = max((y2 - y1) + self.padding_y * 2, getattr(self, "minimum_height", 0))
             r = h / 2
-            
-            # Генерируем градиентный фон
-            bg_source = self.bg_color if self.bg_color is not None else self.fg
-            self.bg_image = create_gradient_pill_img(w, h, r, get_darker_rgb(bg_source), center_alpha=128)
-            self.outline_image = create_round_outline_img(max(1, int(w)), max(1, int(h)), max(1, int(r)), OUTLINE_ACCENT_COLOR, thickness=2, alpha=240)
-            
+
+            bg_source = self.bg_color if self.bg_color is not None else SETTINGS_THEME["panel"]
+            r = min(r, SETTINGS_THEME["radius"])
+            # The plate itself is matte glass drawn by the background scene (D51); this image only
+            # catches the pointer, and the hover halo replaces the old outline.
+            self.bg_image = create_round_rect_img(w, h, r, bg_source, alpha=0)
+            self.outline_image = create_glow_img(max(1, int(w)), max(1, int(h)), max(1, int(r)), OUTLINE_ACCENT_COLOR)
+
             cx = x1 + (x2 - x1) / 2
             cy = y1 + (y2 - y1) / 2
+            if not self._hovered:
+                self._rest_cx = cx
+            self._plate_rect = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            self._plate_radius = r
+            self._sync_plate()
             
             self.canvas.coords(self.bg_id, cx, cy)
             self.canvas.itemconfig(self.bg_id, image=self.bg_image)
@@ -30993,6 +32858,8 @@ function FindProxyForURLEx(url, host) {{
             self.canvas.tag_lower(self.bg_id, self.text_id)
             self.canvas.tag_raise(self.outline_id, self.bg_id)
             self.canvas.tag_raise(self.text_id, self.outline_id)
+            if self.icon_id is not None:
+                self.canvas.tag_raise(self.icon_id, self.text_id)
             
             # Привязываем события к фону
             self.canvas.tag_bind(self.bg_id, "<ButtonPress-1>", self._on_press)
@@ -31004,17 +32871,48 @@ function FindProxyForURLEx(url, host) {{
             self.canvas.tag_bind(self.outline_id, "<Enter>", lambda e: self._set_hover(True))
             self.canvas.tag_bind(self.outline_id, "<Leave>", lambda e: self._set_hover(False))
 
+        def _sync_plate(self):
+            rect = getattr(self, "_plate_rect", None)
+            shown = rect is not None and self.canvas.itemcget(self.text_id, "state") != "hidden"
+            if shown:
+                glass_plate(("btn", id(self)), rect, self._plate_radius)
+            else:
+                glass_unplate(("btn", id(self)))
+
+        def _recenter(self):
+            """The bold hover caption is wider: grow it around the resting centre, not from one edge."""
+            cx = self._rest_cx
+            if cx is None:
+                return
+            if self.icon_id is not None:
+                icon_box = self.canvas.bbox(self.icon_id)
+                text_box = self.canvas.bbox(self.text_id)
+                if not icon_box or not text_box:
+                    return
+                icon_width = icon_box[2] - icon_box[0]
+                gap = round(6 * UI_SCALE)
+                left = cx - (icon_width + gap + (text_box[2] - text_box[0])) / 2
+                self.canvas.coords(self.icon_id, left, self.y)
+                self.canvas.coords(self.text_id, left + icon_width + gap, self.y)
+            else:
+                box = self.canvas.bbox(self.text_id)
+                if box:
+                    self.canvas.move(self.text_id, cx - (box[0] + box[2]) / 2, 0)
+
         def _set_hover(self, hovered):
             try:
                 if self.canvas.itemcget(self.text_id, "state") == "hidden":
                     return
+                self._hovered = bool(hovered)
                 self.canvas.config(cursor="hand2" if hovered else "")
-                self.canvas.itemconfig(self.outline_id, state="normal" if hovered else "hidden")
+                lit = glass_hover(hovered, self._plate_rect, self._plate_radius) if hovered else glass_hover(False)
+                self.canvas.itemconfig(self.outline_id, state="normal" if hovered and not lit else "hidden")
                 self.canvas.itemconfig(
                     self.text_id,
                     fill=self.hover_fg if hovered else self.fg,
                     font=self.hover_font if hovered else self.base_font,
                 )
+                self._recenter()
             except:
                 pass
 
@@ -31022,12 +32920,16 @@ function FindProxyForURLEx(url, host) {{
             state = "normal" if visible else "hidden"
             try: self.canvas.itemconfig(self.text_id, state=state)
             except: pass
+            if self.icon_id is not None:
+                self.canvas.itemconfig(self.icon_id, state=state)
             try: self.canvas.itemconfig(self.bg_id, state=state)
             except: pass
             try: self.canvas.itemconfig(self.outline_id, state="hidden")
             except: pass
+            self._sync_plate()
 
         def move_to(self, x, y, anchor):
+            self.x, self.y, self.anchor = x, y, anchor
             self.canvas.coords(self.text_id, x, y)
             self.canvas.itemconfig(self.text_id, anchor=anchor)
             self._draw_bg()
@@ -31051,6 +32953,8 @@ function FindProxyForURLEx(url, host) {{
             if "fg" in kwargs:
                 self.fg = kwargs["fg"]
                 self.canvas.itemconfig(self.text_id, fill=self.fg)
+                if self.icon_id is not None:
+                    self.canvas.itemconfig(self.icon_id, fill=self.fg)
                 self._draw_bg()
             if "bg" in kwargs:
                 self.bg_color = kwargs["bg"]
@@ -31267,7 +33171,14 @@ function FindProxyForURLEx(url, host) {{
         except Exception: pass
         try: apply_window_icon(root)
         except: pass
+        # The main window has one size (owner): stretching it is not offered.
         root.resizable(False, False)
+        UI_SCALE = nova_desktop_ui.display_scale(root)
+        MIN_MAIN_WIDTH = round(nova_desktop_ui.MIN_WIDTH * UI_SCALE)
+        MIN_MAIN_HEIGHT = round(nova_desktop_ui.MIN_HEIGHT * UI_SCALE)
+        root.minsize(MIN_MAIN_WIDTH, MIN_MAIN_HEIGHT)
+        root.bind("<Map>", lambda event: nova_profiles_ui.apply_title_bar_theme(root, True)
+                  if event.widget is root else None, add="+")
         root.configure(bg=COLOR_BG)
         
         # Применяем тему Windows к заголовку окна
@@ -31278,8 +33189,11 @@ function FindProxyForURLEx(url, host) {{
         except: pass
 
         def start_move(event):
-            root._drag_start_x = event.x
-            root._drag_start_y = event.y
+            # Pointer and window origin in SCREEN coordinates at the press. do_move used
+            # winfo_x() + (event.x - start): winfo_x() lags the geometry just set, and event.x is
+            # relative to a window that is itself moving, so the window shook while it was dragged by its body.
+            root._drag_start_pointer = (event.x_root, event.y_root)
+            root._drag_start_origin = (root.winfo_x(), root.winfo_y())
             # Monitor bounds are queried dynamically in do_move to handle multi-monitor transitions correctly
             
             # === НОВОЕ: При клике на главное окно поднимаем лог на передний план (если открыт) ===
@@ -31290,17 +33204,13 @@ function FindProxyForURLEx(url, host) {{
 
 
         def do_move(event):
-            # Calculate new main positions
-            x = root.winfo_x() + (event.x - root._drag_start_x)
-            y = root.winfo_y() + (event.y - root._drag_start_y)
-            
-            # 1. Update Main Window immediately
-            root.geometry(f"+{x}+{y}")
-            
-            # 2. Update Log Window immediately (Synchronous Sync)
-            # This makes the log window feel "glued" to the main window
-            if log_window and log_window.state() == "normal":
-                align_log_window_to_main(forced_main_geom=(x, y, root.winfo_width(), root.winfo_height()))
+            start = getattr(root, "_drag_start_pointer", None)
+            origin = getattr(root, "_drag_start_origin", None)
+            if start is None or origin is None:
+                return
+            # Only the main window moves. Side windows (log, settings, appearance, profiles) are placed
+            # when they open and stay where they are: nothing is recalculated during the drag.
+            root.geometry(f"+{origin[0] + event.x_root - start[0]}+{origin[1] + event.y_root - start[1]}")
 
         root.bind("<Button-1>", start_move)
         root.bind("<B1-Motion>", do_move)
@@ -31351,17 +33261,23 @@ function FindProxyForURLEx(url, host) {{
 
         state = load_window_state()
         geom = state.get("main_geometry")
-        w, h = 360, 270
+        w, h = MIN_MAIN_WIDTH, MIN_MAIN_HEIGHT
         if geom:
             geom_applied = False
             try:
                 m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", str(geom).strip())
                 if m:
-                    w_try, h_try = int(m.group(1)), int(m.group(2))
+                    old_size = (int(m.group(1)), int(m.group(2)))
+                    # Fixed size: a size saved by an older, stretchable build is ignored,
+                    # only the position is restored.
+                    w_try, h_try = MIN_MAIN_WIDTH, MIN_MAIN_HEIGHT
                     x_try, y_try = int(m.group(3)), int(m.group(4))
                     probe_x = x_try + max(20, w_try // 2)
                     probe_y = y_try + 20
                     if is_monitor_available(probe_x, probe_y):
+                        left, top, right, bottom = get_monitor_work_area(probe_x, probe_y)
+                        x_try = max(left, min(x_try, right - w_try))
+                        y_try = max(top + 32, min(y_try, bottom - h_try - 40))
                         root.geometry(f"{w_try}x{h_try}+{x_try}+{y_try}")
                         w, h = w_try, h_try
                         geom_applied = True
@@ -31370,10 +33286,8 @@ function FindProxyForURLEx(url, host) {{
                             print(f"[UI] Геометрия вне экрана, сброс: {geom}")
                 else:
                     # Legacy format fallback (size only)
-                    root.geometry(geom)
                     m2 = re.match(r"(\d+)x(\d+)", str(geom))
-                    if m2:
-                        w, h = int(m2.group(1)), int(m2.group(2))
+                    root.geometry(f"{w}x{h}")
                     geom_applied = True
             except:
                 geom_applied = False
@@ -31405,151 +33319,59 @@ function FindProxyForURLEx(url, host) {{
         main_canvas.bind("<Button-1>", start_move)
         main_canvas.bind("<B1-Motion>", do_move)
 
-        # Beta Mode Flag
-        is_beta_mode = False
-        try:
-            bg_image = None
-            if not getattr(sys, 'frozen', False):
-                img_path = get_internal_path(os.path.join("img", "background.png"))
-                if os.path.exists(os.path.join(get_base_dir(), "img", "background.jpg")):
-                    print("[UI] Внимание: найден background.jpg, но программа поддерживает только PNG!")
-                if os.path.exists(img_path):
-                    bg_image = tk.PhotoImage(file=img_path, master=root)
-            if bg_image is None:
-                try:
-                    from PIL import ImageTk
-                    embedded_bg = _load_embedded_pil_image("background")
-                    if embedded_bg is not None:
-                        bg_image = ImageTk.PhotoImage(embedded_bg, master=root)
-                except:
-                    pass
-
-            if bg_image is not None:
-                main_canvas.bg_image = bg_image
-                main_canvas.create_image(0, 0, image=bg_image, anchor="nw")
-            else:
-                # Fallback: Gradient Background (Sapphire -> Yogurt)
-                # Only if running as script (.pyw)
-                if not getattr(sys, 'frozen', False):
-                    is_beta_mode = True # Set flag
-                    # Draw Gradient Rectangle
-                    # Sapphire (#0F52BA) to Yogurt (#FFB6C1)
-                    # We can simulate this with lines or a pill image stretched
-                    w_c = main_canvas.winfo_reqwidth()
-                    h_c = main_canvas.winfo_reqheight()
-                    if w_c < 10: w_c, h_c = w, h
-                    
-                    # Create gradient image manually
-                    try:
-                        from PIL import Image, ImageTk, ImageDraw
-                        grad = Image.new('RGB', (w_c, h_c), "#0F52BA")
-                        draw = ImageDraw.Draw(grad)
-                        
-                        r1, g1, b1 = 15, 82, 186   # Sapphire
-                        r2, g2, b2 = 255, 182, 193 # Yogurt
-                        
-                        for i in range(h_c):
-                            r = int(r1 + (r2 - r1) * i / h_c)
-                            g = int(g1 + (g2 - g1) * i / h_c)
-                            b = int(b1 + (b2 - b1) * i / h_c)
-                            draw.line([(0, i), (w_c, i)], fill=(r, g, b))
-                            
-                        grad_tk = ImageTk.PhotoImage(grad)
-                        main_canvas.bg_image = grad_tk
-                        main_canvas.create_image(0, 0, image=grad_tk, anchor="nw")
-                        
-                        # Add Beta Tester Label
-                        # Position: Below the toggle button (h/2 + 10 + 40 + gap)
-                        # Center: w/2
-                        main_canvas.create_text(w/2, h/2 + 65, text="версия для бета-тестеров", 
-                                              font=("Segoe UI", 8), fill="#FFFFFF")
-
-                    except ImportError:
-                        pass # PIL not found, fallback to default bg color
-                        
-        except Exception as e:
-            print(f"[UI] Ошибка загрузки фона: {e}")
-
-        status_label = CanvasLabel(main_canvas, w/2, h/2 - 45, "Запуск...", ("Segoe UI Semibold", 10), "grey", outline_color="#DFF07E", outline_width=2)
+        main_scene = nova_desktop_ui.DesktopScene(
+            main_canvas, APPEARANCE, CURRENT_VERSION, preferences_path=APPEARANCE_FILE,
+            on_error=lambda message: globals().get("log_print", print)(message))
+        main_scene.draw(w, h)
+        main_fonts = nova_appearance.font_roles(APPEARANCE["theme"])
+        initial_layout = nova_desktop_ui.main_layout(w, h, UI_SCALE)
+        status_label = CanvasLabel(main_canvas, *initial_layout["status"], "Запуск...",
+                                   main_fonts["status"], SETTINGS_THEME["text"],
+                                   outline_width=0, formatter=nova_desktop_ui.status_text, zone="status")
         status_label.bind("<Button-1>", start_move)
         status_label.bind("<B1-Motion>", do_move)
-        
-        btn_toggle = RoundedButton(main_canvas, w/2, h/2 + 10, 160, 40, 20, COLOR_BLUEBERRY_YOGURT, "ПОДКЛЮЧИТЬ", toggle_service)
-        
-        # Style for Log Button
-        log_fg = "#777777"
-        log_bg = "#E0E0E0"
-        if is_beta_mode:
-             log_fg = "#FFFFFF"     # White Text
-             log_bg = "#0F52BA"     # Sapphire Background
-             
-        update_button_default_fg = COLOR_TEXT_NORMAL
-        update_button_available_fg = COLOR_TEXT_NORMAL
+        btn_toggle = RoundedButton(main_canvas, *initial_layout["action"], round(197 * UI_SCALE), round(48 * UI_SCALE),
+                                   round(24 * UI_SCALE), COLOR_BLUEBERRY_YOGURT,
+                                   "ПОДКЛЮЧИТЬ", toggle_service,
+                                   fg=SETTINGS_THEME["accent"])
+        log_fg = SETTINGS_THEME["text"]
+        log_bg = SETTINGS_THEME["panel"]
+
+        update_button_default_fg = SETTINGS_THEME["accent"]
+        update_button_available_fg = SETTINGS_THEME["accent"]
         btn_update = CanvasLabel(
             main_canvas,
-            w - 12,
-            14,
+            *initial_layout["update"],
             "Обновить до",
-            ("Segoe UI Semibold", 9),
+            main_fonts["notice"],
             fg=update_button_available_fg,
-            anchor="ne",
-            outline_color="#DFF07E",
-            outline_width=2,
+            anchor="center",
+            outline_width=0,
+            glow=True,
         )
         btn_update.bind("<Button-1>", lambda e: request_installer_update())
         btn_update.bind("<Enter>", lambda e: main_canvas.config(cursor="hand2"))
         btn_update.bind("<Leave>", lambda e: main_canvas.config(cursor=""))
         btn_update.set_visible(False)
-        # Bottom corner rows, shared by the indicator pills (left) and the buttons (right): the
-        # same centres and the same font. A pill is ~23 px tall, so the lowest centre stays 16 px
-        # above the edge -- at 10 px its lower part was cut off by the window.
-        MAIN_ROW_STEP = 26
-        MAIN_ROW_1 = h - 16
-        MAIN_ROW_2 = MAIN_ROW_1 - MAIN_ROW_STEP
-        MAIN_ROW_3 = MAIN_ROW_2 - MAIN_ROW_STEP
-        MAIN_CORNER_FONT = ("Segoe UI", 9, "bold")
-        btn_logs = CanvasButton(main_canvas, w-10, MAIN_ROW_1, "Показать лог", MAIN_CORNER_FONT, toggle_log_window, anchor="e", fg=log_fg, bg_color=log_bg)
-        btn_logs.set_visible(False)
+        MAIN_ROW_1 = initial_layout["footer_y"]
+        MAIN_ROW_2 = MAIN_ROW_1
+        MAIN_ROW_3 = MAIN_ROW_1
+        MAIN_CORNER_FONT = main_fonts["control"]
+        btn_logs = CanvasButton(main_canvas, w * 5 / 6 - 8, MAIN_ROW_1, "Журнал",
+                                MAIN_CORNER_FONT, toggle_log_window, anchor="center", fg=log_fg, bg_color=log_bg, icon="✍")
         btn_settings = None
         btn_profiles = None
         refresh_update_button()
+        # Dev only: `--fake-update[=<версия>]` shows the «Обновить до …» button without a release.
+        # Source runs never check GitHub (not compiled), so this is the only way to see it.
+        for _fake_arg in sys.argv:
+            if _fake_arg == "--fake-update" or _fake_arg.startswith("--fake-update="):
+                set_update_state(available=True, checking=False,
+                                 version=_fake_arg.partition("=")[2] or CURRENT_VERSION)
+                break
 
-        window_hovered = False
-
-        def on_window_enter(event):
-            global window_hovered
-            if window_hovered:
-                return
-            window_hovered = True
-            if btn_logs:
-                btn_logs.set_visible(True)
-            if btn_settings:
-                btn_settings.set_visible(True)
-            if btn_profiles:
-                btn_profiles.set_visible(True)
-
-        def on_window_leave(event):
-            global window_hovered
-            if not window_hovered:
-                return
-            # Prevent flickering on child widgets
-            x, y = root.winfo_pointerxy()
-            wx = root.winfo_rootx()
-            wy = root.winfo_rooty()
-            ww = root.winfo_width()
-            wh = root.winfo_height()
-            if not (wx <= x < wx + ww and wy <= y < wy + wh):
-                window_hovered = False
-                if btn_logs:
-                    btn_logs.set_visible(False)
-                if btn_settings:
-                    btn_settings.set_visible(False)
-                if btn_profiles:
-                    btn_profiles.set_visible(False)
-
-        root.bind("<Enter>", on_window_enter)
-        root.bind("<Leave>", on_window_leave)
-
+        ui_jobs = nova_desktop_ui.UiJobs(root)
+        ui_log_pump.start(root, _deliver_log_rows)
         routing_settings_window_ref = {
             "win": None,
             "last_toggle_ts": 0.0,
@@ -31560,7 +33382,7 @@ function FindProxyForURLEx(url, host) {{
             ("telegram", "Telegram"),
             ("whatsapp", "WhatsApp"),
             ("discord", "Discord"),
-            ("games", "Games"),
+            ("games", "Игры"),
             ("obs", "OBS"),
             ("spotify", "Spotify"),
             ("ai_apps", "ИИ-приложения"),
@@ -31568,10 +33390,10 @@ function FindProxyForURLEx(url, host) {{
         # "warp" and "opera" are the two VPN slots now: the primary (Cloudflare or Proton) and the
         # secondary (Opera or Tor). The stored values stay, so settings of every version still read.
         routing_mode_pill_labels = {
-            "auto": "Auto",
+            "auto": "Авто",
             "warp": "Осн.",
             "opera": "Доп.",
-            "direct": "Direct",
+            "direct": "Напрямую",
             "tor": "Tor",
         }
         opera_region_pill_labels = {
@@ -31594,11 +33416,12 @@ function FindProxyForURLEx(url, host) {{
                 self._command = command
                 self._selected = False
                 self._hover = False
-                self._width = int(width)
-                self._height = int(height)
-                self._radius = 11
-                self._base_font = ("Segoe UI", 8)
-                self._hover_font = ("Segoe UI Semibold", 8)
+                self._width = max(int(width), round(44 * UI_SCALE))
+                self._height = round(height * UI_SCALE)
+                self.configure(width=self._width, height=self._height)
+                self._radius = round(min(SETTINGS_THEME["radius"], 10) * UI_SCALE)
+                self._base_font = nova_appearance.font_roles(APPEARANCE["theme"])["control"]
+                self._hover_font = self._base_font
                 self._fill_id = self.create_image(self._width // 2, self._height // 2, anchor="center")
                 self._outline_id = self.create_image(self._width // 2, self._height // 2, anchor="center", state="hidden")
                 self._text_id = self.create_text(self._width // 2, self._height // 2, text=text, font=self._base_font)
@@ -31608,8 +33431,10 @@ function FindProxyForURLEx(url, host) {{
                 self._render()
 
             def set_selected(self, selected):
-                self._selected = bool(selected)
-                self._render()
+                selected = bool(selected)
+                if self._selected != selected:
+                    self._selected = selected
+                    self._render()
 
             def _on_enter(self, _event=None):
                 self._hover = True
@@ -31626,6 +33451,15 @@ function FindProxyForURLEx(url, host) {{
                     self._command()
 
             def _render(self):
+                text = self.itemcget(self._text_id, "text")
+                text_width = max(int(self.tk.call("font", "measure", font, text))
+                                 for font in (self._base_font, self._hover_font))
+                width = max(self._width, text_width + round(20 * UI_SCALE))
+                if width != self._width:
+                    self._width = width
+                    self.configure(width=width)
+                    for item in (self._fill_id, self._outline_id, self._text_id):
+                        self.coords(item, width / 2, self._height / 2)
                 bg = SETTINGS_THEME["pill_on_bg"] if self._selected else SETTINGS_THEME["pill_off_bg"]
                 fg = SETTINGS_THEME["pill_on_fg"] if self._selected else SETTINGS_THEME["pill_off_fg"]
                 hover_fg = get_lighter_hex(fg, 0.18)
@@ -31777,13 +33611,14 @@ function FindProxyForURLEx(url, host) {{
                     logger(f"[NRPT] Ошибка динамического применения DNS: {e}")
 
             # 4. Автоподключение к VPN. Живого действия здесь нет намеренно:
-            # настройка решает только за следующий запуск, а поднятый транспорт
-            # снимается кнопкой ОТКЛЮЧИТЬ - иначе «Сохранить» рвало бы туннели.
+            # настройка решает только за следующий запуск (VPN при этом поднимается
+            # всегда, настройка управляет лишь включением маршрутизации), а поднятый
+            # транспорт снимается кнопкой ОТКЛЮЧИТЬ - иначе «Сохранить» рвало бы туннели.
             if bool(prev_sys.get("vpn_autoconnect", True)) != bool(new_sys.get("vpn_autoconnect", True)):
                 if bool(new_sys.get("vpn_autoconnect", True)):
-                    logger("[Routing] Автоподключение включено: Nova будет подключаться при запуске.")
+                    logger("[Routing] Автоподключение включено: при запуске маршрутизация включится сразу.")
                 else:
-                    logger("[Routing] Автоподключение выключено: при запуске Nova подключаться не будет.")
+                    logger("[Routing] Автоподключение выключено: при запуске VPN поднимется, а маршрутизация - по кнопке ПОДКЛЮЧИТЬ.")
 
             logger(
                 "[Routing] Настройки сохранены: "
@@ -31827,6 +33662,8 @@ function FindProxyForURLEx(url, host) {{
                     mon_left,
                     mon_right,
                     current_side,
+                    mon_top=mon_top,
+                    mon_bottom=mon_bottom,
                 )
                 if existing and existing.winfo_exists():
                     existing.current_side = side
@@ -31856,29 +33693,6 @@ function FindProxyForURLEx(url, host) {{
             except:
                 pass
 
-        def _align_routing_settings_window_to_main(event=None, forced_main_geom=None, cached_mon_bounds=None):
-            try:
-                existing = routing_settings_window_ref.get("win")
-                if not existing or not existing.winfo_exists() or str(existing.state()) == "withdrawn":
-                    return
-                if event and getattr(event, "widget", None) not in (None, root):
-                    return
-                existing.update_idletasks()
-                popup_w = max(360, existing.winfo_width() or existing.winfo_reqwidth())
-                popup_h = existing.winfo_height() or existing.winfo_reqheight()
-                pos_x, pos_y = _compute_settings_popup_geometry(
-                    popup_w,
-                    popup_h,
-                    forced_main_geom=forced_main_geom,
-                    cached_mon_bounds=cached_mon_bounds,
-                )
-                target_geometry = f"{popup_w}x{popup_h}+{pos_x}+{pos_y}"
-                if existing.geometry() != target_geometry:
-                    existing.geometry(target_geometry)
-                _sync_settings_owner(existing)
-            except:
-                pass
-
         def _close_routing_settings_window():
             existing = routing_settings_window_ref.get("win")
             try:
@@ -31887,26 +33701,10 @@ function FindProxyForURLEx(url, host) {{
             except:
                 pass
 
-        def _show_existing_routing_settings_window(existing):
-            try:
-                if not existing or not existing.winfo_exists():
-                    return
-                try:
-                    refresh_state = getattr(existing, "_refresh_state", None)
-                    if callable(refresh_state):
-                        refresh_state()
-                except:
-                    pass
-                popup_w = max(360, existing.winfo_reqwidth())
-                popup_h = existing.winfo_reqheight()
-                pos_x, pos_y = _compute_settings_popup_geometry(popup_w, popup_h)
-                existing.geometry(f"{popup_w}x{popup_h}+{pos_x}+{pos_y}")
-                existing.deiconify()
-                _raise_settings_window(existing)
-            except:
-                pass
-
-        def _show_new_routing_settings_window(win):
+        def _reveal_routing_settings_window(win):
+            # A withdrawn Toplevel repaints every child canvas one by one once it is mapped,
+            # which reads as the whole window being redrawn. Map it transparent, let Tk
+            # finish those paints, then make it opaque in a single step.
             try:
                 if not win or not win.winfo_exists():
                     return
@@ -31914,29 +33712,93 @@ function FindProxyForURLEx(url, host) {{
                 popup_h = win.winfo_reqheight()
                 pos_x, pos_y = _compute_settings_popup_geometry(popup_w, popup_h)
                 win.geometry(f"{popup_w}x{popup_h}+{pos_x}+{pos_y}")
+                with contextlib.suppress(Exception):
+                    win.attributes("-alpha", 0.0)
                 win.deiconify()
                 _raise_settings_window(win)
+                with contextlib.suppress(Exception):
+                    win.update_idletasks()
+
+                def _make_opaque(w=win):
+                    with contextlib.suppress(Exception):
+                        if w.winfo_exists():
+                            w.update_idletasks()
+                            w.attributes("-alpha", 1.0)
+
+                win.after(20, _make_opaque)
+            except:
+                with contextlib.suppress(Exception):
+                    win.attributes("-alpha", 1.0)
+
+        def _show_existing_routing_settings_window(existing):
+            try:
+                if not existing or not existing.winfo_exists():
+                    return
+                routing_settings_window_ref["pending_show"] = True
+
+                def _reveal_when_ready(w=existing):
+                    # A second click while the state was loading cancels the open.
+                    if not routing_settings_window_ref.get("pending_show"):
+                        return
+                    routing_settings_window_ref["pending_show"] = False
+                    _reveal_routing_settings_window(w)
+
+                refresh_state = getattr(existing, "_refresh_state", None)
+                if callable(refresh_state):
+                    try:
+                        # Refresh before showing, so the pills do not repaint on screen.
+                        refresh_state(on_done=_reveal_when_ready)
+                        return
+                    except:
+                        pass
+                _reveal_when_ready()
             except:
                 pass
 
-        def toggle_routing_settings_window():
+        def _show_new_routing_settings_window(win):
+            _reveal_routing_settings_window(win)
+
+        def toggle_routing_settings_window(precreate=False):
             now_ts = time.time()
             last_toggle_ts = float(routing_settings_window_ref.get("last_toggle_ts") or 0.0)
-            if now_ts - last_toggle_ts < 0.18:
+            if not precreate and now_ts - last_toggle_ts < 0.18:
                 return
-            routing_settings_window_ref["last_toggle_ts"] = now_ts
+            if not precreate:
+                routing_settings_window_ref["last_toggle_ts"] = now_ts
             existing = routing_settings_window_ref.get("win")
             try:
                 if existing and existing.winfo_exists():
+                    if precreate:
+                        return
                     if str(existing.state()) != "withdrawn":
                         _close_routing_settings_window()
+                        return
+                    if routing_settings_window_ref.get("pending_show"):
+                        routing_settings_window_ref["pending_show"] = False
                         return
                     root.after_idle(lambda w=existing: _show_existing_routing_settings_window(w))
                     return
             except:
                 routing_settings_window_ref["win"] = None
 
-            saved = load_routing_settings()
+            if routing_settings_window_ref.get("building"):
+                return
+            routing_settings_window_ref["building"] = True
+
+            def _collect():
+                return (load_routing_settings(), nova_vpn_slots.primary_choice_from_selection(
+                    nova_profiles.load_selection(get_base_dir()))["kind"])
+
+            def _ready(value, error):
+                routing_settings_window_ref["building"] = False
+                if error is not None:
+                    log_print(f"[UI] Не удалось подготовить настройки: {error}")
+                    return
+                _build_routing_settings_window(value[0], value[1], precreate)
+
+            ui_jobs.submit(_collect, _ready, "NovaSettingsData")
+
+        def _build_routing_settings_window(saved, initial_primary, precreate):
             current_modes = {
                 key: get_routing_group_mode(key, saved)
                 for key, _label in routing_group_rows
@@ -31964,24 +33826,19 @@ function FindProxyForURLEx(url, host) {{
 
             win.protocol("WM_DELETE_WINDOW", _close_settings)
 
-            outer = tk.Frame(win, bg=SETTINGS_THEME["bg"], padx=10, pady=10)
+            outer = tk.Frame(win, bg=SETTINGS_THEME["bg"], padx=14, pady=12)
             outer.pack(fill="both", expand=True)
 
             tk.Label(
                 outer,
-                text="Настройки",
-                font=("Segoe UI", 10),
+                text="Маршрутизация",
+                font=(SETTINGS_THEME["heading_family"], 14, "bold"),
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
                 anchor="w",
             ).pack(fill="x", pady=(0, 6))
 
             pills_by_group = {}
-            try:
-                initial_primary = nova_vpn_slots.primary_choice_from_selection(
-                    nova_profiles.load_selection(get_base_dir()))["kind"]
-            except Exception:
-                initial_primary = nova_vpn_slots.PRIMARY_AUTO
             primary_state = {"value": initial_primary, "initial": initial_primary}
             primary_pills = {}
             secondary_state = {"value": nova_vpn_slots.secondary_pill_key(get_secondary_vpn_choice(saved))}
@@ -32009,20 +33866,19 @@ function FindProxyForURLEx(url, host) {{
                 tk.Label(
                     row,
                     text=group_label,
-                    width=11,
+                    width=15,
                     anchor="w",
                     bg=SETTINGS_THEME["bg"],
                     fg=SETTINGS_THEME["text"],
-                    font=("Segoe UI", 9),
-                ).pack(side="left")
+                    font=(SETTINGS_THEME["font_family"], 9),
+                ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
                 pill_frame = tk.Frame(row, bg=SETTINGS_THEME["bg"])
                 pill_frame.pack(side="right", fill="x", expand=True)
                 pills_by_group[group_key] = {}
-                # The browser row also offers Tor; five narrower pills keep the row width.
-                if group_key == "browser":
-                    row_modes, pill_width = ("auto", "warp", "opera", "direct", "tor"), 50
-                else:
-                    row_modes, pill_width = ("auto", "warp", "opera", "direct"), 62
+                # No separate Tor pill in the browser row any more (owner 2026-11-14): Tor lives in the
+                # second VPN's pills and in «Авто». A saved "tor" browser route still reads and keeps its value.
+                row_modes = ("auto", "warp", "opera", "direct")
+                pill_width = 62
                 for index, mode_key in enumerate(row_modes):
                     btn = PopupPillButton(
                         pill_frame,
@@ -32044,6 +33900,10 @@ function FindProxyForURLEx(url, host) {{
             def _set_primary(kind_key):
                 primary_state["value"] = kind_key
                 _refresh_primary_pills()
+                if kind_key == nova_vpn_slots.PRIMARY_NOVA and primary_state.get("initial") == kind_key:
+                    # The chip that is already chosen: saving will not reconnect, so re-sort by ping
+                    # now (a changed choice reconnects on save, and the connect scans first).
+                    kick_nova_list_scan("нажата «Nova»")
 
             def _refresh_secondary_pills():
                 for pill_key, btn in secondary_pills.items():
@@ -32057,19 +33917,19 @@ function FindProxyForURLEx(url, host) {{
                 ("Основной",
                  [(k, nova_vpn_slots.PRIMARY_PILL_LABELS[k]) for k in nova_vpn_slots.PRIMARY_CHOICES],
                  primary_pills, _set_primary, (6, 3)),
-                ("Дополнит.", list(nova_vpn_slots.SECONDARY_PILL_CHOICES), secondary_pills, _set_secondary, (3, 3)),
+                ("Дополнительный", list(nova_vpn_slots.SECONDARY_PILL_CHOICES), secondary_pills, _set_secondary, (3, 3)),
             ):
                 slot_row = tk.Frame(outer, bg=SETTINGS_THEME["bg"])
                 slot_row.pack(fill="x", pady=row_pady)
                 tk.Label(
                     slot_row,
                     text=row_label,
-                    width=11,
+                    width=15,
                     anchor="w",
                     bg=SETTINGS_THEME["bg"],
                     fg=SETTINGS_THEME["text"],
-                    font=("Segoe UI", 9),
-                ).pack(side="left")
+                    font=(SETTINGS_THEME["font_family"], 9),
+                ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
                 slot_pill_frame = tk.Frame(slot_row, bg=SETTINGS_THEME["bg"])
                 slot_pill_frame.pack(side="right", fill="x", expand=True)
                 # Six primary kinds and five secondary ones no longer fit at the width four did.
@@ -32115,12 +33975,12 @@ function FindProxyForURLEx(url, host) {{
             tk.Label(
                 autostart_row,
                 text="Автозапуск",
-                width=11,
+                width=15,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
-                font=("Segoe UI", 9),
-            ).pack(side="left")
+                font=(SETTINGS_THEME["font_family"], 9),
+            ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
             autostart_pill_frame = tk.Frame(autostart_row, bg=SETTINGS_THEME["bg"])
             autostart_pill_frame.pack(side="right", fill="x", expand=True)
             for index, mode_key in enumerate(("on", "off")):
@@ -32148,13 +34008,13 @@ function FindProxyForURLEx(url, host) {{
             vpn_autoconnect_row.pack(fill="x", pady=(3, 3))
             tk.Label(
                 vpn_autoconnect_row,
-                text="Автоподкл.",
-                width=11,
+                text="Автоподключение",
+                width=15,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
-                font=("Segoe UI", 9),
-            ).pack(side="left")
+                font=(SETTINGS_THEME["font_family"], 9),
+            ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
             vpn_autoconnect_pill_frame = tk.Frame(vpn_autoconnect_row, bg=SETTINGS_THEME["bg"])
             vpn_autoconnect_pill_frame.pack(side="right", fill="x", expand=True)
             for index, mode_key in enumerate(("on", "off")):
@@ -32183,12 +34043,12 @@ function FindProxyForURLEx(url, host) {{
             tk.Label(
                 game_overlay_row,
                 text="Game Bar",
-                width=11,
+                width=15,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
-                font=("Segoe UI", 9),
-            ).pack(side="left")
+                font=(SETTINGS_THEME["font_family"], 9),
+            ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
             game_overlay_pill_frame = tk.Frame(game_overlay_row, bg=SETTINGS_THEME["bg"])
             game_overlay_pill_frame.pack(side="right", fill="x", expand=True)
             for index, mode_key in enumerate(("off", "restore")):
@@ -32216,6 +34076,12 @@ function FindProxyForURLEx(url, host) {{
                     secondary_state.get("value"), get_secondary_vpn_choice(latest_settings))
                 secondary_profile_block = nova_vpn_slots.normalize_secondary_profile_block(
                     latest_settings.get(nova_vpn_slots.SECONDARY_PROFILE_KEY))
+                if secondary_state.get("value") == "nova":
+                    # The «Nova» pill is the profile mode narrowed to the built-in list (ring token).
+                    secondary_profile_block = {"group": nova_vpn_slots.RING_NOVA, "profile": ""}
+                elif (secondary_mode == nova_vpn_slots.SECONDARY_PROFILE
+                      and secondary_profile_block["group"] == nova_vpn_slots.RING_NOVA):
+                    secondary_profile_block = {"group": _default_reserve_profile_group(), "profile": ""}
                 if secondary_mode == nova_vpn_slots.SECONDARY_PROFILE and not secondary_profile_block["group"]:
                     # The row's «Свой» pill names a kind, not a profile: the node or the group is
                     # chosen in «Профили» or in the slot menu. Pressed with nothing chosen yet, it
@@ -32300,21 +34166,27 @@ function FindProxyForURLEx(url, host) {{
             btn_save_popup.set_selected(True)
             btn_save_popup.pack(side="right", padx=(0, 6))
 
-            def _refresh_popup_state():
-                try:
-                    latest = load_routing_settings()
-                except:
-                    latest = DEFAULT_ROUTING_SETTINGS
+            def _refresh_popup_state(latest=None, current_primary=None, on_done=None):
+                if latest is None:
+                    def _collect():
+                        return (load_routing_settings(), nova_vpn_slots.primary_choice_from_selection(
+                            nova_profiles.load_selection(get_base_dir()))["kind"])
+                    def _ready(value, error):
+                        try:
+                            if error is not None:
+                                log_print(f"[UI] Не удалось обновить настройки: {error}")
+                            elif win.winfo_exists():
+                                _refresh_popup_state(*value)
+                        finally:
+                            if callable(on_done):
+                                on_done()
+                    ui_jobs.submit(_collect, _ready, "NovaSettingsRefresh")
+                    return
                 for key, _label in routing_group_rows:
                     current_modes[key] = get_routing_group_mode(key, latest)
                     _refresh_group_pills(key)
                 secondary_state["value"] = nova_vpn_slots.secondary_pill_key(get_secondary_vpn_choice(latest))
                 _refresh_secondary_pills()
-                try:
-                    current_primary = nova_vpn_slots.primary_choice_from_selection(
-                        nova_profiles.load_selection(get_base_dir()))["kind"]
-                except Exception:
-                    current_primary = nova_vpn_slots.PRIMARY_AUTO
                 primary_state["value"] = current_primary
                 primary_state["initial"] = current_primary
                 _refresh_primary_pills()
@@ -32329,11 +34201,11 @@ function FindProxyForURLEx(url, host) {{
                 _refresh_vpn_autoconnect_pills()
 
             win._refresh_state = _refresh_popup_state
-            _refresh_popup_state()
+            _refresh_popup_state(saved, initial_primary)
 
             win.update_idletasks()
-            root.after_idle(lambda w=win: _show_new_routing_settings_window(w))
-            root.bind("<Configure>", _align_routing_settings_window_to_main, add="+")
+            if not precreate:
+                root.after_idle(lambda w=win: _show_new_routing_settings_window(w))
 
         # «Профили». The window lives in resources/nova_profiles_ui.py and sees Nova only
         # through this context (DESIGN.md §10). Status getters are called on the window's
@@ -32378,26 +34250,17 @@ function FindProxyForURLEx(url, host) {{
                 wm._primary_choice_cache = None
             if wm is None or not _core_services_running():
                 logger(f"[VPN] Основной VPN: «{name}» — применится при подключении.")
+                if kind == nova_vpn_slots.PRIMARY_NOVA:
+                    # Nothing reconnects now, so nothing would scan: re-sort the list by ping here.
+                    kick_nova_list_scan("выбран «Nova»")
                 return True
             logger(f"[VPN] Основной VPN: переключаемся на «{name}» ({source}).")
             wm.apply_selection_now(_describe_profile_selection(saved_selection))
             return True
 
         def _default_reserve_profile_group():
-            """The imported group a bare «Свой» falls back to: VLESS first, then Custom.
-
-            VLESS first because that group refills itself from subscriptions, so it is the one that
-            still has candidates a week later; Custom holds only what the owner put there by hand.
-            Returns "" when neither has a usable profile -- the runner then says so in the log.
-            """
-            try:
-                records = nova_profiles.list_profiles(get_base_dir())
-            except Exception:
-                return nova_profiles.GROUP_VLESS
-            for group in (nova_profiles.GROUP_VLESS, nova_profiles.GROUP_CUSTOM):
-                if any(r.get("group") == group and r.get("valid") for r in records):
-                    return group
-            return nova_profiles.GROUP_VLESS
+            """All imported protocols share one logical group; old ids remain valid."""
+            return nova_profiles.GROUP_CUSTOM
 
         def _apply_secondary_vpn_choice(mode, region=None, entry=None, source="меню",
                                         profile_group=None, profile_id=None):
@@ -32451,8 +34314,9 @@ function FindProxyForURLEx(url, host) {{
                 stats = nova_profiles.load_stats(base)
             except Exception:
                 return out
-            for group in (nova_profiles.GROUP_VLESS, nova_profiles.GROUP_CUSTOM):
-                chosen = next((x for x in wanted if x.partition("/")[0] == group), "")
+            for group in (nova_profiles.GROUP_CUSTOM,):
+                chosen = next((x for x in wanted if x.partition("/")[0] == group
+                               or group == nova_profiles.GROUP_CUSTOM and x.partition("/")[0] == nova_profiles.GROUP_VLESS), "")
                 sel = {"version": 1, "mode": nova_profiles.MODE_GROUP, "group": group}
                 try:
                     plan = nova_profiles.build_attempt_plan(records, sel, stats=stats)
@@ -32483,8 +34347,12 @@ function FindProxyForURLEx(url, host) {{
             data = {"primary": {"kind": nova_vpn_slots.PRIMARY_AUTO, "country": "", "profile": ""},
                     "countries": [], "secondary": get_secondary_vpn_choice(), "reissue_busy": False,
                     "imported": {}}
+            if data["secondary"].get("profile_group") == nova_profiles.GROUP_VLESS:
+                data["secondary"]["profile_group"] = nova_profiles.GROUP_CUSTOM
             with contextlib.suppress(Exception):
                 data["primary"] = nova_vpn_slots.primary_choice_from_selection(nova_profiles.load_selection(base))
+                if data["primary"].get("kind") == nova_vpn_slots.PRIMARY_VLESS:
+                    data["primary"]["kind"] = nova_vpn_slots.PRIMARY_CUSTOM
             with contextlib.suppress(Exception):
                 data["countries"] = nova_vpn_slots.order_countries(
                     nova_profiles.proton_countries(nova_profiles.list_profiles(base)))
@@ -32504,16 +34372,31 @@ function FindProxyForURLEx(url, host) {{
                 data["reissue_busy"] = bool(jobs is not None and jobs._pipeline_lock.locked())
             return data
 
+        vpn_popup_cache = {}
+
+        def _cached_vpn_menu(slot, data, x_root, y_root):
+            cached = vpn_popup_cache.get(slot)
+            if cached and cached[0] == APPEARANCE["theme"] and cached[1] == data:
+                _popup_vpn_menu(cached[2], x_root, y_root)
+                return True
+            return False
+
+        def _remember_vpn_menu(slot, data, menu):
+            old = vpn_popup_cache.get(slot)
+            if old is not None:
+                old[2].destroy()
+            vpn_popup_cache[slot] = (APPEARANCE["theme"], data, menu)
+
         def _vpn_menu_options():
             return {
                 "tearoff": 0,
                 "bg": SETTINGS_THEME["bg"],
                 "fg": SETTINGS_THEME["text"],
-                "activebackground": SETTINGS_THEME["pill_on_bg"],
-                "activeforeground": SETTINGS_THEME["pill_on_fg"],
+                "activebackground": SETTINGS_THEME["accent"],
+                "activeforeground": nova_desktop_ui.action_foreground(APPEARANCE["theme"]),
                 "selectcolor": SETTINGS_THEME["pill_on_fg"],
-                "disabledforeground": SETTINGS_THEME["muted"],
-                "font": ("Segoe UI", 9),
+                "disabledforeground": SETTINGS_THEME["value"],
+                "font": nova_appearance.font_roles(APPEARANCE["theme"])["control"],
             }
 
         def _run_ui_worker(target, name, *args):
@@ -32538,11 +34421,11 @@ function FindProxyForURLEx(url, host) {{
             frame.pack(fill="both", expand=True, padx=8, pady=8)
             query = tk.StringVar()
             entry = tk.Entry(frame, textvariable=query, bg=theme["panel"], fg=theme["text"],
-                             insertbackground=theme["text"], relief="flat", font=("Segoe UI", 9),
+                             insertbackground=theme["text"], relief="flat", font=("Segoe UI Semibold", 9),
                              highlightthickness=1, highlightbackground=theme["border"],
                              highlightcolor=theme["pill_on_bg"])
             entry.pack(fill="x", pady=(0, 4))
-            count = tk.Label(frame, bg=theme["bg"], fg=theme["muted"], font=("Segoe UI", 8), anchor="w")
+            count = tk.Label(frame, bg=theme["bg"], fg=theme["muted"], font=("Segoe UI Semibold", 8), anchor="w")
             count.pack(fill="x", pady=(0, 4))
             box = tk.Frame(frame, bg=theme["bg"])
             box.pack(fill="both", expand=True)
@@ -32550,7 +34433,7 @@ function FindProxyForURLEx(url, host) {{
             lb = tk.Listbox(box, yscrollcommand=scroll.set, activestyle="none", exportselection=False,
                             bg=theme["panel"], fg=theme["text"], selectbackground=theme["pill_on_bg"],
                             selectforeground=theme["pill_on_fg"], highlightthickness=0, relief="flat",
-                            font=("Segoe UI", 9), width=60, height=22)
+                            font=("Segoe UI Semibold", 9), width=60, height=22)
             scroll.config(command=lb.yview)
             scroll.pack(side="right", fill="y")
             lb.pack(side="left", fill="both", expand=True)
@@ -32607,6 +34490,8 @@ function FindProxyForURLEx(url, host) {{
             return top
 
         def _show_primary_vpn_menu(data, x_root, y_root):
+            if _cached_vpn_menu("primary", data, x_root, y_root):
+                return
             primary = data.get("primary") or {}
             kind = primary.get("kind") or nova_vpn_slots.PRIMARY_AUTO
             if kind == nova_vpn_slots.PRIMARY_PROTON:
@@ -32616,15 +34501,18 @@ function FindProxyForURLEx(url, host) {{
             else:
                 current = kind
             var = tk.StringVar(value=current)
-            menu = tk.Menu(root, **_vpn_menu_options())
+            menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
             menu.add_command(label="Основной VPN", state="disabled")
             menu.add_separator()
-            for choice in (nova_vpn_slots.PRIMARY_AUTO, nova_vpn_slots.PRIMARY_CF_AWG, nova_vpn_slots.PRIMARY_CF_MASQUE):
+            # The order is the «Авто» order (owner 2026-11-14): CF AWG > MASQUE > Proton > Custom. «Nova» is
+            # not here: the built-in list serves the secondary slot.
+            for choice in (nova_vpn_slots.PRIMARY_AUTO, nova_vpn_slots.PRIMARY_CF_AWG,
+                           nova_vpn_slots.PRIMARY_CF_MASQUE):
                 menu.add_radiobutton(
                     label=nova_vpn_slots.PRIMARY_MENU_LABELS[choice], variable=var, value=choice,
                     command=lambda c=choice: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", c, "", "меню"),
                 )
-            proton_menu = tk.Menu(menu, **_vpn_menu_options())
+            proton_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
             proton_menu.add_radiobutton(
                 label="Любая страна (ближайшая)", variable=var, value=f"{nova_vpn_slots.PRIMARY_PROTON}:",
                 command=lambda: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
@@ -32643,11 +34531,10 @@ function FindProxyForURLEx(url, host) {{
                 proton_menu.add_command(label="Профилей Proton ещё нет — выпустятся сами", state="disabled")
             menu.add_cascade(label=nova_vpn_slots.PRIMARY_MENU_LABELS[nova_vpn_slots.PRIMARY_PROTON], menu=proton_menu)
             imported = data.get("imported") or {}
-            for group_name, imported_kind in ((nova_profiles.GROUP_VLESS, nova_vpn_slots.PRIMARY_VLESS),
-                                              (nova_profiles.GROUP_CUSTOM, nova_vpn_slots.PRIMARY_CUSTOM)):
+            for group_name, imported_kind in ((nova_profiles.GROUP_CUSTOM, nova_vpn_slots.PRIMARY_CUSTOM),):
                 info = imported.get(group_name) or {}
                 rows = list(info.get("rows") or [])
-                sub = tk.Menu(menu, **_vpn_menu_options())
+                sub = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
                 sub.add_radiobutton(
                     # «Auto», not «Любой профиль группы»: Nova measures the head of the group and
                     # starts with the node that answered fastest, then measures the rest once the
@@ -32691,9 +34578,12 @@ function FindProxyForURLEx(url, host) {{
                 command=_confirm_reissue_personal,
             )
             menu._nova_var = var  # the variable must outlive this function
+            _remember_vpn_menu("primary", data, menu)
             _popup_vpn_menu(menu, x_root, y_root)
 
         def _show_secondary_vpn_menu(data, x_root, y_root):
+            if _cached_vpn_menu("secondary", data, x_root, y_root):
+                return
             choice = data.get("secondary") or {}
             mode = choice.get("mode") or nova_vpn_slots.SECONDARY_AUTO
             if mode == nova_vpn_slots.SECONDARY_OPERA:
@@ -32705,13 +34595,20 @@ function FindProxyForURLEx(url, host) {{
             else:
                 current = "auto"
             var = tk.StringVar(value=current)
-            menu = tk.Menu(root, **_vpn_menu_options())
+            menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
             menu.add_command(label="Дополнительный VPN", state="disabled")
             menu.add_separator()
             menu.add_radiobutton(
                 label="Авто", variable=var, value="auto",
                 command=lambda: _run_ui_worker(_apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
                                                nova_vpn_slots.SECONDARY_AUTO, None, None, "меню"),
+            )
+            # The order is the secondary «Авто» order (owner 2026-11-14): Nova > Opera > Proton > Custom > Tor.
+            menu.add_radiobutton(
+                label="Nova", variable=var, value=f"profile:{nova_vpn_slots.RING_NOVA}",
+                command=lambda: _run_ui_worker(
+                    _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                    nova_vpn_slots.SECONDARY_PROFILE, None, None, "меню", nova_vpn_slots.RING_NOVA, ""),
             )
             for region in nova_vpn_slots.OPERA_REGIONS:
                 menu.add_radiobutton(
@@ -32720,7 +34617,7 @@ function FindProxyForURLEx(url, host) {{
                                                             nova_vpn_slots.SECONDARY_OPERA, r, None, "меню"),
                 )
             proton_group = nova_profiles.GROUP_PROTON
-            proton_menu = tk.Menu(menu, **_vpn_menu_options())
+            proton_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
             proton_menu.add_radiobutton(
                 label="Любая страна (ближайшая)", variable=var, value=f"profile:{proton_group}",
                 command=lambda: _run_ui_worker(
@@ -32740,18 +34637,10 @@ function FindProxyForURLEx(url, host) {{
             if not proton_by_country:
                 proton_menu.add_command(label="Профилей Proton ещё нет — выпустятся сами", state="disabled")
             menu.add_cascade(label="Proton", menu=proton_menu)
-            tor_menu = tk.Menu(menu, **_vpn_menu_options())
-            for entry_key, entry_label in nova_vpn_slots.TOR_ENTRIES:
-                tor_menu.add_radiobutton(
-                    label=entry_label, variable=var, value=f"tor:{entry_key}",
-                    command=lambda e=entry_key: _run_ui_worker(_apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
-                                                               nova_vpn_slots.SECONDARY_TOR, None, e, "меню"),
-                )
-            menu.add_cascade(label="Tor", menu=tor_menu)
             imported = data.get("imported") or {}
-            own_menu = tk.Menu(menu, **_vpn_menu_options())
+            own_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
             has_any = False
-            for group_name in (nova_profiles.GROUP_VLESS, nova_profiles.GROUP_CUSTOM):
+            for group_name in (nova_profiles.GROUP_CUSTOM,):
                 info = imported.get(group_name) or {}
                 rows = list(info.get("rows") or [])
                 if rows:
@@ -32794,10 +34683,19 @@ function FindProxyForURLEx(url, host) {{
                 own_menu.add_command(label="Импортируйте профиль в «Профили»", state="disabled")
             menu.add_cascade(label=nova_vpn_slots.SECONDARY_MENU_LABELS[nova_vpn_slots.SECONDARY_PROFILE],
                              menu=own_menu)
+            tor_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
+            for entry_key, entry_label in nova_vpn_slots.TOR_ENTRIES:
+                tor_menu.add_radiobutton(
+                    label=entry_label, variable=var, value=f"tor:{entry_key}",
+                    command=lambda e=entry_key: _run_ui_worker(_apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                                                               nova_vpn_slots.SECONDARY_TOR, None, e, "меню"),
+                )
+            menu.add_cascade(label="Tor", menu=tor_menu)
             menu.add_separator()
             menu.add_command(label="Обновить мосты Tor",
                              command=lambda: _run_ui_worker(_refresh_tor_bridges_now, "NovaTorBridges"))
             menu._nova_var = var
+            _remember_vpn_menu("secondary", data, menu)
             _popup_vpn_menu(menu, x_root, y_root)
 
         def _refresh_tor_bridges_now():
@@ -32808,11 +34706,10 @@ function FindProxyForURLEx(url, host) {{
         def _popup_vpn_menu(menu, x_root, y_root):
             try:
                 menu.tk_popup(int(x_root), int(y_root))
-            except Exception:
-                pass
+            except tk.TclError as error:
+                log_print(f"[UI] Не удалось открыть меню VPN: {error}")
             finally:
-                with contextlib.suppress(Exception):
-                    menu.grab_release()
+                menu.grab_release()
 
         def _confirm_reissue_personal():
             try:
@@ -32838,25 +34735,17 @@ function FindProxyForURLEx(url, host) {{
                 return
             vpn_menu_request["busy"] = True
 
-            def _worker():
-                try:
-                    data = _gather_vpn_menu_data()
-                except Exception:
-                    data = {}
+            def _show(data, error):
+                vpn_menu_request["busy"] = False
+                if error is not None:
+                    log_print(f"[UI] Не удалось подготовить меню VPN: {error}")
+                    return
+                if slot_key == "primary":
+                    _show_primary_vpn_menu(data, x_root, y_root)
+                elif slot_key == "secondary":
+                    _show_secondary_vpn_menu(data, x_root, y_root)
 
-                def _show():
-                    vpn_menu_request["busy"] = False
-                    if slot_key == "primary":
-                        _show_primary_vpn_menu(data, x_root, y_root)
-                    elif slot_key == "secondary":
-                        _show_secondary_vpn_menu(data, x_root, y_root)
-
-                try:
-                    root.after(0, _show)
-                except Exception:
-                    vpn_menu_request["busy"] = False
-
-            _run_ui_worker(_worker, "NovaVpnMenuData")
+            ui_jobs.submit(_gather_vpn_menu_data, _show, "NovaVpnMenuData")
 
         def _route_browsers_through_tor_worker(enable, tor_entry=None):
             """Browser row <-> "tor" through apply_routing_settings_live: one path for PAC and Tor."""
@@ -33087,64 +34976,600 @@ function FindProxyForURLEx(url, host) {{
 
         btn_settings = CanvasButton(
             main_canvas,
-            w - 10,
+            w / 2,
             MAIN_ROW_2,
             "⚙ Настройки",
             MAIN_CORNER_FONT,
             toggle_routing_settings_window,
-            anchor="e",
+            anchor="center",
             fg=log_fg,
             bg_color=log_bg,
         )
-        btn_settings.set_visible(False)
+        btn_settings.set_visible(True)
 
         btn_profiles = CanvasButton(
             main_canvas,
-            w - 10,
+            w / 6 + 8,
             MAIN_ROW_3,
-            "Профили",
+            "📑 Профили",
             MAIN_CORNER_FONT,
             toggle_profiles_window_ui,
-            anchor="e",
+            anchor="center",
             fg=log_fg,
             bg_color=log_bg,
         )
-        btn_profiles.set_visible(False)
+        btn_profiles.set_visible(True)
 
         INDICATOR_WARP = "#8FD8FF"
         INDICATOR_EU = "#D8B6BF"
         INDICATOR_TOR = "#B79CFF"
-        # Градиент вордмарка dns-ai.ru, взят с самого сайта:
-        # linear-gradient(100deg, #58a6ff 0%, #7ea6ff 45%, #a371f7 100%).
-        # Стопы, а не два конца: середина у логотипа сдвинута к 45 %.
-        INDICATOR_DNS_AI = ((0.0, "#58a6ff"), (0.45, "#7ea6ff"), (1.0, "#a371f7"))
+        # DNS-AI по нынешнему логотипу dns-ai.ru: лист на зелёной плашке (favicon.svg, #145a4b),
+        # листва сайта --lv3 #86b84e -> --lv1 #4f9a43 -> --lv2 #2f7a4a. Тёмный конец осветлён
+        # (#3f9a6a), иначе последняя буква тонет на тёмном стекле окна. Прежний сине-фиолетовый
+        # градиент (#58a6ff -> #a371f7) принадлежал старому вордмарку сайта.
+        INDICATOR_DNS_AI = ((0.0, "#86b84e"), (0.5, "#5fae55"), (1.0, "#3f9a6a"))
         INDICATOR_PENDING = "#777777"
 
         region_indicator_pill = CanvasRegionPill(
             main_canvas,
-            10,
-            MAIN_ROW_1,
-            MAIN_CORNER_FONT,
+            initial_layout["slot_x"],
+            initial_layout["slot_y"],
+            main_fonts["body"],
             anchor="sw",
             bg_color=log_bg,
         )
+        region_indicator_pill.slot_width = initial_layout["slot_width"]
+        region_indicator_pill.button_width = initial_layout["slot_button_w"]
+        region_indicator_pill.button_centers = initial_layout["slot_button_centers"]
+        region_indicator_pill.next_centers = initial_layout["slot_next_centers"]
+        region_indicator_pill.next_width = initial_layout["slot_next_w"]
         region_indicator_pill.set_regions([])
         # Сегменты «основной» и «дополнительный» кликабельны: меню быстрого переключения.
         region_indicator_pill.set_click_handler(open_vpn_slot_menu)
+
+        next_profile_state = {"primary": False, "secondary": False}
+
+        def _switch_to_next_profile(slot_key):
+            """«>» beside a slot button: move that slot (and only it) on to its next profile."""
+            if next_profile_state.get(slot_key):
+                return
+            if not _core_services_running():
+                log_print("[VPN] Следующий профиль: сначала подключите Nova.")
+                return
+            next_profile_state[slot_key] = True
+            region_indicator_pill.set_busy(slot_key, True)
+
+            def _work():
+                try:
+                    if slot_key == "primary":
+                        wm = globals().get("warp_manager")
+                        return wm.switch_to_next_profile() if wm is not None else ""
+                    return _secondary_next_profile()
+                finally:
+                    next_profile_state[slot_key] = False
+
+            def _done(value, error):
+                region_indicator_pill.set_busy(slot_key, False)
+                label = "Основной" if slot_key == "primary" else "Дополнительный"
+                if error is not None:
+                    log_print(f"[VPN] {label} VPN: следующий профиль не включился: {error}")
+                elif value:
+                    shown = "" if value is True else f" {value}"
+                    log_print(f"[VPN] {label} VPN: включён следующий профиль{shown}.")
+                else:
+                    log_print(f"[VPN] {label} VPN: следующий профиль не включился.")
+
+            ui_jobs.submit(_work, _done, "NovaNextProfile")
+
+        def _secondary_next_profile():
+            ctl = globals().get("secondary_vpn_controller")
+            if ctl is None or not ctl.running:
+                return ""
+            result = ctl.next_now()
+            if result == "end":
+                ring = (nova_profiles.GROUP_CLOUDFLARE, nova_profiles.GROUP_MASQUE,
+                        nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CUSTOM)
+                here = str(ctl.profile_runner().status().get("group") or "")
+                here = nova_profiles.GROUP_CUSTOM if here == nova_profiles.GROUP_VLESS else here
+                valid = [r for r in nova_profiles.list_profiles(get_base_dir()) if r.get("valid")]
+                start = ring.index(here) if here in ring else -1
+                target = next((g for g in (ring[(start + i) % len(ring)] for i in range(1, len(ring) + 1))
+                               if g != here and nova_proxy.group_records(valid, g)), "")
+                if target and _apply_secondary_vpn_choice(
+                        nova_vpn_slots.SECONDARY_PROFILE, source="кнопка «>»",
+                        profile_group=target, profile_id=""):
+                    return f"группы «{target}»"
+                return ""
+            if result:
+                return True
+            if ctl.kind == nova_vpn_slots.SECONDARY_OPERA:
+                # A fixed Opera region has no ring: «next» is the next region.
+                regions = list(nova_vpn_slots.OPERA_REGIONS)
+                current = nova_vpn_slots.normalize_opera_region(ctl.region)
+                nxt = regions[(regions.index(current) + 1) % len(regions)] if current in regions else regions[0]
+                if _apply_secondary_vpn_choice(nova_vpn_slots.SECONDARY_OPERA, region=nxt, source="кнопка «>»"):
+                    return f"Opera {nxt}"
+            return ""
+
+        region_indicator_pill.set_next_handler(_switch_to_next_profile)
         indicator_log_state = {"shown": None}
 
-        # Строкой выше регионов: DNS-AI градиентом вордмарка dns-ai.ru значит,
+        # Строкой выше регионов: DNS-AI зелёным градиентом листвы dns-ai.ru значит,
         # что системный резолвер - это он и правила NRPT не нужны вовсе. Серый -
         # подмену делает Nova своим каскадом. Пусто - ни того, ни другого.
         dns_ai_indicator_pill = CanvasRegionPill(
             main_canvas,
-            10,
-            MAIN_ROW_2,
-            MAIN_CORNER_FONT,
-            anchor="sw",
+            w - initial_layout["slot_x"],
+            initial_layout["route_heading_y"],
+            main_fonts["caption"],
+            anchor="e",
             bg_color=log_bg,
         )
-        dns_ai_indicator_pill.set_regions([])
+        dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", SETTINGS_THEME["muted"], "dns_ai")])
+        dns_ai_install_state = {"busy": False, "menu": None}
+
+        def _install_dns_ai():
+            if dns_ai_install_state["busy"]:
+                return
+            dns_ai_install_state["busy"] = True
+            log_print("[DNS-AI] Настройка шифрованного DNS Windows 11…")
+
+            def _work():
+                # Адреса cf./ru. - это адреса CDN: они плавают, поэтому берутся сейчас и проверяются запросом.
+                plan = nova_dns_ai.current_install_plan()
+                result = nova_dns_ai.install_system_dns(snapshot_path=dns_ai_restore_path(), plan=plan)
+                try:
+                    refresh_nrpt_for_system_dns(log_print)
+                except Exception as error:
+                    log_print(f"[DNS-AI] DNS установлен, но правила Nova не обновились: {error}")
+                return result
+
+            def _done(value, error):
+                dns_ai_install_state["busy"] = False
+                if error is not None:
+                    log_print(f"[DNS-AI] Установка не завершена: {error}")
+                    messagebox.showerror("DNS-AI", str(error), parent=root)
+                    return
+                dns_ai_watch_state["next_check_ts"] = 0.0
+                apply_dns_ai_indicator_state(True, False, True)
+                log_print("[DNS-AI] В Windows настроен DNS over HTTPS без открытого DNS.")
+
+            ui_jobs.submit(_work, _done, "NovaDnsAiInstall")
+
+        def _takeover_dns_ai():
+            """DNS-AI в Windows поставлен не Nova (вручную или прежней версией): Nova сама возвращает адаптеры на
+            автоматический DNS и ставит каскад заново, чтобы знать «до» и уметь вернуть. При сбое прежние адреса
+            DNS-AI возвращаются."""
+            if dns_ai_install_state["busy"]:
+                return
+            dns_ai_install_state["busy"] = True
+
+            def _work():
+                if not nova_dns_ai.external_dns_ai_in_use(dns_ai_restore_path()):
+                    return "skip"
+                log_print("[DNS-AI] DNS-AI в Windows поставлен не Nova: сбрасываю DNS на автоматический и ставлю заново…")
+                plan = nova_dns_ai.current_install_plan()
+                nova_dns_ai.takeover_system_dns(dns_ai_restore_path(), plan=plan)
+                try:
+                    refresh_nrpt_for_system_dns(log_print)
+                except Exception as error:
+                    log_print(f"[DNS-AI] DNS установлен, но правила Nova не обновились: {error}")
+                return "done"
+
+            def _done(value, error):
+                dns_ai_install_state["busy"] = False
+                if error is not None:
+                    log_print(f"[DNS-AI] Установка не завершена: {error}")
+                    messagebox.showerror("DNS-AI", str(error), parent=root)
+                    return
+                if value == "skip":
+                    log_print("[DNS-AI] Работа через DNS-AI: система уже его использует (настроено не Nova, адреса не мои — не меняю).")
+                    return
+                dns_ai_watch_state["next_check_ts"] = 0.0
+                apply_dns_ai_indicator_state(True, False, True)
+                log_print("[DNS-AI] В Windows настроен DNS over HTTPS без открытого DNS; прежний DNS сохранён, "
+                          "«Системный DNS» вернёт его.")
+
+            ui_jobs.submit(_work, _done, "NovaDnsAiTakeover")
+
+        def _restore_system_dns():
+            if dns_ai_install_state["busy"]:
+                return
+            dns_ai_install_state["busy"] = True
+            log_print("[DNS-AI] Возвращаем прежний системный DNS…")
+
+            def _work():
+                result = nova_dns_ai.restore_system_dns(dns_ai_restore_path())
+                try:
+                    refresh_nrpt_for_system_dns(log_print)
+                except Exception as error:
+                    log_print(f"[DNS-AI] DNS возвращён, но правила Nova не обновились: {error}")
+                return result
+
+            def _done(value, error):
+                dns_ai_install_state["busy"] = False
+                if error is not None:
+                    log_print(f"[DNS-AI] DNS не возвращён: {error}")
+                    messagebox.showerror("DNS-AI", str(error), parent=root)
+                    return
+                dns_ai_watch_state["next_check_ts"] = 0.0
+                log_print("[DNS-AI] Системный DNS возвращён как был до DNS-AI.")
+
+            ui_jobs.submit(_work, _done, "NovaDnsAiRestore")
+
+        def _choose_dns_ai(choice):
+            """Явный выбор пользователя: он сохраняется и дальше сильнее того, что стоит в системе."""
+            settings = load_routing_settings()
+            settings.setdefault("system", {})["dns_ai_choice"] = choice
+            save_routing_settings(settings)
+            installed = bool(_nrpt_state.get("system_dns_ai"))
+            if choice == "dns_ai":
+                if installed and not nova_dns_ai.has_restore_snapshot(dns_ai_restore_path()):
+                    _takeover_dns_ai()
+                elif installed:
+                    log_print("[DNS-AI] Работа через DNS-AI: система уже его использует.")
+                elif nova_dns_ai.is_windows_11():
+                    _install_dns_ai()
+                else:
+                    log_print("[DNS-AI] Выбрано DNS-AI. Установка DoH доступна в Windows 11; поставьте клиент DNS-AI сами.")
+            else:
+                if installed and nova_dns_ai.has_restore_snapshot(dns_ai_restore_path()):
+                    _restore_system_dns()
+                elif installed:
+                    log_print("[DNS-AI] Выбран системный DNS. DNS-AI настроен не Nova, адреса в Windows не меняю; "
+                              "Nova больше не перехватывает его трафик.")
+                else:
+                    log_print("[DNS-AI] Выбран системный DNS.")
+
+        def _sync_dns_ai_entrance():
+            """Применить сохранённый выбор входа; ru сбрасывается на "auto" (следующий вход каскада),
+            если ссылки больше нет или её не приняли/отозвали."""
+            settings = load_routing_settings()
+            system = settings.setdefault("system", {})
+            choice = nova_dns_ai.normalize_entrance(system.get("dns_ai_entrance"))
+            reason = nova_dns_ai.entrance_reset_reason(choice)
+            if reason:
+                system["dns_ai_entrance"] = "auto"
+                save_routing_settings(settings)
+                log_print(f"[DNS-AI] Вход ru отключён: {reason}. Работает следующий вход каскада (dns → cf).")
+                choice = "auto"
+            nova_dns_ai.set_preferred_entrance(choice)
+            return choice
+
+        def _push_dns_ai_entrance_to_windows():
+            """Порядок серверов в Windows следует выбору входа - только там, где DNS-AI ставила сама Nova."""
+            if not (get_dns_ai_effective_choice() == "dns_ai"
+                    and nova_dns_ai.has_restore_snapshot(dns_ai_restore_path())):
+                return
+
+            def _work():
+                return nova_dns_ai.refresh_system_dns(dns_ai_restore_path())
+
+            def _done(value, error):
+                if error is not None:
+                    log_print(f"[DNS-AI] Порядок входов в Windows не обновлён: {error}")
+                elif (value or {}).get("changed"):
+                    log_print("[DNS-AI] Порядок входов в списке серверов Windows обновлён.")
+            ui_jobs.submit(_work, _done, "NovaDnsAiEntrancePush")
+
+        def _choose_dns_ai_entrance(choice):
+            choice = nova_dns_ai.normalize_entrance(choice)
+            windows_note = ""
+            if choice == "ru":
+                # Принята ли ссылка — вопрос выбора входа. Метод системного DoH Windows (POST у ru даёт 413)
+                # решает только одно: попадёт ли ru в список серверов Windows. Раньше он запрещал и сам
+                # выбор, и принятая ссылка выглядела отвергнутой, хотя Nova ходит к ru сама по GET.
+                reason = nova_dns_ai.ru_blocker()
+                if reason:
+                    messagebox.showinfo("DNS-AI", f"Вход ru сейчас недоступен: {reason}.", parent=root)
+                    return
+                windows_note = nova_dns_ai.windows_ru_blocker()
+            settings = load_routing_settings()
+            settings.setdefault("system", {})["dns_ai_entrance"] = choice
+            save_routing_settings(settings)
+            nova_dns_ai.set_preferred_entrance(choice)
+            log_print(f"[DNS-AI] Первым идёт вход: {choice if choice != 'auto' else 'dns → cf → ru'}.")
+            if windows_note:
+                log_print(f"[DNS-AI] Вход ru выбран для DNS-клиента Nova (GET). Windows: {windows_note}.")
+                messagebox.showinfo(
+                    "DNS-AI",
+                    "Вход ru выбран: ссылка принята, Nova ходит к ru сама (GET)."+"\n\n"+
+                    "Для списка серверов Windows: " + windows_note + ".",
+                    parent=root)
+            _push_dns_ai_entrance_to_windows()
+
+        def _set_dns_ai_personal_link():
+            """ru.dns-ai.ru работает только по личной ссылке из Витрины; без неё этот вход пропускается."""
+            try:
+                text = simpledialog.askstring(
+                    "DNS-AI", "Личная ссылка ru.dns-ai.ru из Витрины:", parent=root, show="*")
+            except Exception:
+                text = None
+            if not (text or "").strip():
+                return
+            try:
+                nova_dns_ai.save_personal_token(text)
+            except (ValueError, RuntimeError, OSError) as error:
+                messagebox.showerror("DNS-AI", str(error), parent=root)
+                return
+            log_print("[DNS-AI] Личная ссылка ru.dns-ai.ru сохранена, проверяю…")
+
+            def _done(state, error):
+                if error is not None or state == nova_dns_ai.LINK_UNVERIFIED:
+                    log_print("[DNS-AI] Ссылка ru: не удалось проверить, сохранено.")
+                    messagebox.showinfo("DNS-AI", "Не удалось проверить, ссылка сохранена. "
+                                        "Nova проверит её позже сама.", parent=root)
+                elif state == nova_dns_ai.LINK_REJECTED:
+                    log_print("[DNS-AI] Ссылка ru не принята (404).")
+                    messagebox.showwarning("DNS-AI", "Ссылка не принята (проверьте в Витрине, не отозвана ли). "
+                                           "Она сохранена, но выбрать ru нельзя, пока её не примут.", parent=root)
+                else:
+                    log_print("[DNS-AI] Ссылка ru принята: вход ru можно выбрать в меню.")
+                    messagebox.showinfo("DNS-AI", "Ссылка принята. Вход ru можно выбрать в меню.", parent=root)
+            ui_jobs.submit(nova_dns_ai.check_personal_link, _done, "NovaDnsAiLinkCheck")
+
+        def _clear_dns_ai_personal_link():
+            nova_dns_ai.clear_personal_token()
+            log_print("[DNS-AI] Личная ссылка ru.dns-ai.ru удалена: вход ru пропускается.")
+            try:
+                if _sync_dns_ai_entrance() == "auto":
+                    _push_dns_ai_entrance_to_windows()
+            except Exception:
+                pass
+
+        def _open_dns_ai_menu(_key, x_root, y_root):
+            old = dns_ai_install_state["menu"]
+            if old is not None:
+                old.destroy()
+            menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
+            dns_ai_install_state["menu"] = menu
+            effective = get_dns_ai_effective_choice()
+            busy = bool(dns_ai_install_state["busy"])
+            menu.add_command(label="🍃 DNS-AI", state="disabled")
+            menu.add_separator()
+            for choice, caption in (("dns_ai", "Работать через DNS-AI"), ("system", "Использовать системный DNS")):
+                mark = "● " if effective == choice else "○ "
+                if busy:
+                    menu.add_command(label=mark + caption, state="disabled")
+                else:
+                    menu.add_command(label=mark + caption, command=lambda value=choice: _choose_dns_ai(value))
+            if busy:
+                menu.add_command(label="Настройка DNS over HTTPS…", state="disabled")
+            menu.add_separator()
+            has_link = bool(nova_dns_ai.load_personal_token())
+            current_entrance = nova_dns_ai.normalize_entrance(
+                (load_routing_settings().get("system") or {}).get("dns_ai_entrance"))
+            menu.add_command(label="Вход DNS-AI", state="disabled")
+            for key, caption in (("auto", "Авто: dns → cf → ru"), ("dns", "dns.dns-ai.ru"),
+                                 ("cf", "cf.dns-ai.ru (Cloudflare)"), ("ru", "ru.dns-ai.ru")):
+                mark = "● " if current_entrance == key else "○ "
+                blocker = nova_dns_ai.ru_blocker() if key == "ru" else ""
+                if blocker:
+                    menu.add_command(label=f"{mark}{caption} — {blocker}", state="disabled")
+                else:
+                    menu.add_command(label=mark + caption,
+                                     command=lambda value=key: _choose_dns_ai_entrance(value))
+            menu.add_command(label=("Заменить личную ссылку ru…" if has_link else "Личная ссылка ru.dns-ai.ru…"),
+                             command=_set_dns_ai_personal_link)
+            if has_link:
+                menu.add_command(label="Удалить личную ссылку ru", command=_clear_dns_ai_personal_link)
+            _popup_vpn_menu(menu, x_root, y_root)
+
+        dns_ai_indicator_pill.set_click_handler(_open_dns_ai_menu)
+
+        def _open_main_link(url):
+            def _open():
+                import webbrowser
+                try:
+                    if not webbrowser.open(url):
+                        log_print("[UI] Не удалось открыть ссылку в браузере.")
+                except OSError as error:
+                    log_print(f"[UI] Не удалось открыть ссылку: {error}")
+            _run_ui_worker(_open, "NovaOpenLink")
+
+        footer_links = []
+
+        def _footer_link_hover(index, hovered):
+            nova_desktop_ui.set_link_hover(footer_links[index], hovered, SETTINGS_THEME["accent"])
+            if index == 1:
+                nova_desktop_ui.set_link_hover(footer_heart, hovered, "#ff7777", underline=False)
+            main_canvas.configure(cursor="hand2" if hovered else "")
+            rect = None
+            if hovered:
+                labels = [footer_links[index]] + ([footer_heart] if index == 1 else [])
+                items = [item for label in labels for item in label.text_items]
+                box = main_canvas.bbox(*items) if items else None
+                if box:
+                    px, py = round(8 * UI_SCALE), round(4 * UI_SCALE)
+                    rect = (box[0] - px, box[1] - py, box[2] + px, box[3] + py)
+            glass_hover(hovered, rect, (rect[3] - rect[1]) / 2.0 if rect else 0)   # a pill, not a rounded square
+
+        for index, (caption, url) in enumerate((("Telegram чат", "https://t.me/nova_txt"),
+                                               ("Благодарности", "https://nova.gratis/donate"))):
+            link = CanvasLabel(main_canvas, 0, 0, caption, main_fonts["caption"],
+                               fg=SETTINGS_THEME["value"], outline_width=0)
+            link.bind("<Button-1>", lambda event, target=url: _open_main_link(target))
+            link.bind("<Enter>", lambda event, i=index: _footer_link_hover(i, True))
+            link.bind("<Leave>", lambda event, i=index: _footer_link_hover(i, False))
+            footer_links.append(link)
+        footer_heart = CanvasLabel(main_canvas, 0, 0, "♥", ("Segoe UI Semibold", 13),
+                                   fg="#ef4444", anchor="e", outline_width=0)
+        footer_heart.bind("<Button-1>", lambda event: _open_main_link("https://nova.gratis/donate"))
+        footer_heart.bind("<Enter>", lambda event: _footer_link_hover(1, True))
+        footer_heart.bind("<Leave>", lambda event: _footer_link_hover(1, False))
+
+        appearance_window_ref = {"view": None}
+
+        def _retheme_widget_tree(widget, previous, current):
+            mapping = {value: current[key] for key, value in previous.items()
+                       if key in current and isinstance(value, str) and value.startswith("#")}
+            for option in ("bg", "fg", "insertbackground", "highlightbackground", "troughcolor"):
+                if option in widget.keys():
+                    old_color = str(widget.cget(option))
+                    if old_color in mapping:
+                        widget.configure(**{option: mapping[old_color]})
+            if "font" in widget.keys() and not isinstance(widget, tk.Text):
+                font = widget.cget("font")
+                size = root.tk.call("font", "actual", font, "-size")
+                weight = root.tk.call("font", "actual", font, "-weight")
+                family = SETTINGS_THEME["heading_family"] if abs(int(size)) >= 14 else SETTINGS_THEME["font_family"]
+                widget.configure(font=(family, size, weight))
+            if isinstance(widget, ModernScrollbar):
+                widget.bg_color = LOG_THEME["bg"]
+                widget.thumb_color = SETTINGS_THEME["border"]
+                widget.hover_color = SETTINGS_THEME["accent"]
+                widget._draw()
+            if isinstance(widget, PopupPillButton):
+                widget._radius = round(min(SETTINGS_THEME["radius"], 10) * UI_SCALE)
+                widget._base_font = nova_appearance.font_roles(APPEARANCE["theme"])["control"]
+                widget._hover_font = widget._base_font
+                widget._render()
+            for child in widget.winfo_children():
+                _retheme_widget_tree(child, previous, current)
+
+        def apply_appearance(preferences):
+            global COLOR_BLUEBERRY_YOGURT, COLOR_BG, COLOR_TEXT_NORMAL, OUTLINE_ACCENT_COLOR
+            global LOG_COLOR_TEXT_NORMAL, LOG_COLOR_TEXT_INFO
+            global update_button_default_fg, update_button_available_fg
+            previous_settings, previous_log = dict(SETTINGS_THEME), dict(LOG_THEME)
+            previous_theme = APPEARANCE["theme"]
+            APPEARANCE.update(preferences)
+            if APPEARANCE["theme"] == previous_theme:
+                main_scene.set_appearance(APPEARANCE)
+                return
+            SETTINGS_THEME.update(nova_appearance.settings_theme(APPEARANCE["theme"]))
+            LOG_THEME.update(nova_appearance.log_theme(APPEARANCE["theme"]))
+            COLOR_BG = SETTINGS_THEME["bg"]
+            COLOR_BLUEBERRY_YOGURT = COLOR_TEXT_NORMAL = OUTLINE_ACCENT_COLOR = SETTINGS_THEME["accent"]
+            LOG_COLOR_TEXT_NORMAL = SETTINGS_THEME["accent"]
+            LOG_COLOR_TEXT_INFO = SETTINGS_THEME["value"]
+            update_button_default_fg = update_button_available_fg = SETTINGS_THEME["accent"]
+            apply_window_icon(root)
+            if globals().get("TRAY_ICON") is not None:
+                TRAY_ICON.icon = nova_desktop_ui.app_icon(64, SETTINGS_THEME["accent"])
+            root.configure(bg=COLOR_BG)
+            main_canvas.configure(bg=COLOR_BG)
+            main_scene.set_appearance(APPEARANCE)
+            fonts = nova_appearance.font_roles(APPEARANCE["theme"])
+            btn_toggle.radius = round(btn_toggle.height / 2)
+            btn_toggle.disabled_color = SETTINGS_THEME["pill_off_bg"]
+            btn_toggle.normal_font = fonts["action"]
+            btn_toggle.hover_font = bold_variant(btn_toggle.normal_font)
+            btn_toggle.config(bg=SETTINGS_THEME["accent"], fg=SETTINGS_THEME["accent"])
+            main_canvas.itemconfig(btn_toggle.text_id, font=btn_toggle.normal_font)
+            status_label.font_spec = fonts["status"]
+            status_label.tk_font.configure(family=fonts["status"][0], size=fonts["status"][1], weight="normal")
+            btn_update.font_spec = fonts["notice"]
+            btn_update.tk_font.configure(family=fonts["notice"][0], size=fonts["notice"][1], weight="bold")
+            btn_update.config(fg=SETTINGS_THEME["accent"])
+            for pill, role in ((region_indicator_pill, "body"), (dns_ai_indicator_pill, "caption")):
+                pill.font_spec = fonts[role]
+                pill.tk_font.configure(family=fonts[role][0], size=fonts[role][1], weight="normal")
+                pill.bg_color = SETTINGS_THEME["panel"]
+                pill.segments = [(text, SETTINGS_THEME["muted"] if color == previous_settings["muted"] else color)
+                                 for text, color in pill.segments]
+                pill._anim_labels = [(text, SETTINGS_THEME["muted"] if color == previous_settings["muted"] else color)
+                                     for text, color in pill._anim_labels]
+                pill._redraw()
+            old_status_color = status_label.fg
+            status_label.config(fg=SETTINGS_THEME["accent"] if old_status_color == previous_settings["accent"]
+                                else SETTINGS_THEME["text"] if old_status_color == previous_settings["text"]
+                                else old_status_color)
+            for button in (btn_logs, btn_settings, btn_profiles, btn_appearance):
+                button.base_font = fonts["control"]
+                button.hover_font = bold_variant(fonts["control"])
+                button.hover_fg = hover_text_color()
+                main_canvas.itemconfig(button.text_id, font=button.base_font)
+                button.config(fg=SETTINGS_THEME["text"], bg=SETTINGS_THEME["panel"])
+            for link in footer_links:
+                link.font_spec = fonts["caption"]
+                link.config(fg=SETTINGS_THEME["value"])
+            profiles_view = nova_profiles_ui.get_profiles_window(profiles_ui_ctx)
+            for child in root.winfo_children():
+                if profiles_view is not None and child is profiles_view.win:
+                    continue
+                if isinstance(child, tk.Toplevel) and child.winfo_exists():
+                    _retheme_widget_tree(child, previous_log if child is log_window else previous_settings,
+                                         LOG_THEME if child is log_window else SETTINGS_THEME)
+                    apply_window_icon(child)
+                    if child is routing_settings_window_ref.get("win"):
+                        child.update_idletasks()
+                        popup_w, popup_h = child.winfo_reqwidth(), child.winfo_reqheight()
+                        x, y = _compute_settings_popup_geometry(popup_w, popup_h)
+                        child.geometry(f"{popup_w}x{popup_h}+{x}+{y}")
+            if profiles_view is not None:
+                profiles_view.apply_theme(SETTINGS_THEME)
+            if log_text_widget is not None:
+                for tag, color in (("normal", SETTINGS_THEME["accent"]), ("info", SETTINGS_THEME["value"]),
+                                   ("clickable_cmd", SETTINGS_THEME["accent"])):
+                    log_text_widget.tag_config(tag, foreground=color)
+
+        def toggle_appearance_window(precreate=False):
+            view = appearance_window_ref["view"]
+            if view is not None and view.top.winfo_exists():
+                if precreate:
+                    return
+                if view.top.state() != "withdrawn":
+                    view.top.withdraw()
+                    return
+                view.show()
+                return
+            def _place_appearance(win):
+                win.update_idletasks()
+                x, y = _compute_settings_popup_geometry(win.winfo_reqwidth(), win.winfo_reqheight())
+                left, top, right, bottom = get_monitor_work_area(root.winfo_rootx() + root.winfo_width() // 2,
+                                                                root.winfo_rooty() + 10)
+                x = max(left, min(x, right - win.winfo_reqwidth()))
+                y = max(top + 32, min(y, bottom - win.winfo_reqheight() - 40))
+                win.geometry(f"+{x}+{y}")
+                apply_window_icon(win)
+            appearance_window_ref["view"] = nova_desktop_ui.AppearanceWindow(
+                root, APPEARANCE, apply_appearance, place_window=_place_appearance, show=not precreate,
+                asset_dirs=[os.path.join(get_resources_dir(), "resources"), get_resources_dir()])
+
+        btn_appearance = CanvasButton(main_canvas, w - round(24 * UI_SCALE), initial_layout["header_y"], "🎨 Оформление", MAIN_CORNER_FONT,
+                                      toggle_appearance_window, anchor="e", fg=log_fg, bg_color=log_bg)
+
+        def layout_main_scene(event=None):
+            if event is not None and event.widget is not main_canvas:
+                return
+            width = max(MIN_MAIN_WIDTH, main_canvas.winfo_width())
+            height = max(MIN_MAIN_HEIGHT, main_canvas.winfo_height())
+            if (width, height) == getattr(main_canvas, "_layout_size", None):
+                return
+            main_canvas._layout_size = (width, height)
+            layout = nova_desktop_ui.main_layout(width, height, UI_SCALE)
+            main_scene.draw(width, height)
+            status_label.move_to(*layout["status"])
+            btn_toggle.move_to(*layout["action"])
+            btn_update.move_to(*layout["update"])
+            btn_appearance.minimum_height = round(32 * UI_SCALE)
+            btn_appearance.move_to(width - round(24 * UI_SCALE), layout["header_y"], "e")
+            for index, button in enumerate((btn_profiles, btn_settings, btn_logs)):
+                button.minimum_width = (width - round(56 * UI_SCALE)) / 3
+                button.minimum_height = round(32 * UI_SCALE)
+                x = round(20 * UI_SCALE) + (width - round(40 * UI_SCALE)) * (index + 0.5) / 3
+                button.move_to(x, layout["footer_y"], "center")
+            right = width - round(24 * UI_SCALE)
+            footer_heart.move_to(right, layout["links_y"], "e")
+            gratitude_right = right - footer_heart.tk_font.measure("♥") - round(5 * UI_SCALE)
+            footer_links[1].move_to(gratitude_right, layout["links_y"], "e")
+            telegram_right = gratitude_right - footer_links[1].tk_font.measure(footer_links[1].text_val) - round(28 * UI_SCALE)
+            footer_links[0].move_to(telegram_right, layout["links_y"], "e")
+            region_indicator_pill.slot_width = layout["slot_width"]
+            region_indicator_pill.button_width = layout["slot_button_w"]
+            region_indicator_pill.button_centers = layout["slot_button_centers"]
+            region_indicator_pill.next_centers = layout["slot_next_centers"]
+            region_indicator_pill.next_width = layout["slot_next_w"]
+            region_indicator_pill.move_to(layout["slot_x"], layout["slot_y"])
+            dns_ai_indicator_pill.move_to(width - layout["slot_x"], layout["route_heading_y"])
+
+        main_canvas.bind("<Configure>", layout_main_scene, add="+")
+        root.after_idle(layout_main_scene)
+        root.bind("<Control-comma>", lambda event: toggle_appearance_window())
+        root.bind("<Control-l>", lambda event: toggle_log_window())
+        root.bind("<Control-p>", lambda event: toggle_profiles_window_ui())
+        root.bind("<Control-space>", lambda event: btn_toggle._on_click(event))
 
         def _get_opera_region_indicator_label():
             """The secondary slot's pill text: EU / US (Opera, maybe «/WARP») or TOR."""
@@ -33170,7 +35595,7 @@ function FindProxyForURLEx(url, host) {{
                 pass
             regions = []
 
-            # Primary VPN: CF AWG, CF MASQUE, PROTON NL, AWG (Custom), CF WARP; the pending choice while down.
+            # Primary VPN: CF AWG, CF MASQUE, PROTON NL, imported protocol, CF WARP; the pending choice while down.
             vpn_text = str(vpn_label or "АВТО")
             if warp_ok:
                 regions.append((vpn_text, INDICATOR_WARP, "primary"))
@@ -33206,14 +35631,19 @@ function FindProxyForURLEx(url, host) {{
                 if getattr(restart_nova, "_in_progress", False):
                     return
                 both_ok = bool(warp_ok and opera_ok)
+                held = bool(globals().get("routing_held", False))
                 if both_ok:
                     global has_connected_once
                     has_connected_once = True
-                    status_label.config(text="АКТИВНО : РАБОТАЕТ", fg=COLOR_TEXT_NORMAL)
+                    if held:
+                        # VPN поднят, трафик в него ещё не направлен: ждём ПОДКЛЮЧИТЬ.
+                        status_label.config(text="ГОТОВ К ЗАПУСКУ", fg="#cccccc")
+                    else:
+                        status_label.config(text="АКТИВНО : РАБОТАЕТ", fg=COLOR_TEXT_NORMAL)
                 else:
-                    # При выключенном автоподключении «ПОДКЛЮЧЕНИЕ» было бы
-                    # враньём: никто не подключается и не собирается.
-                    if globals().get("awaiting_manual_connect", False):
+                    # Подключение никто не просил (автоподключение выкл., ПОДКЛЮЧИТЬ не нажата): VPN
+                    # поднимается тихо, и «ПОДКЛЮЧЕНИЕ» было бы враньём - даже пока туннели ещё идут.
+                    if held:
                         status_label.config(text="ГОТОВ К ЗАПУСКУ", fg="#cccccc")
                     # Остановка сбрасывает has_connected_once, поэтому без этой
                     # проверки «ОСТАНОВЛЕНО» и «ПАУЗА (VPN)» через пару секунд
@@ -33235,11 +35665,11 @@ function FindProxyForURLEx(url, host) {{
                 # не гасит. Серый - уже про работу самой Nova: подмену делает
                 # её каскад NRPT, а его без разблокировки не бывает.
                 if system_dns_ai:
-                    dns_ai_indicator_pill.set_regions([("DNS-AI", INDICATOR_DNS_AI)])
+                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_DNS_AI, "dns_ai")])
                 elif ai_unlock_enabled and rules_applied:
-                    dns_ai_indicator_pill.set_regions([("DNS-AI", INDICATOR_PENDING)])
+                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_PENDING, "dns_ai")])
                 else:
-                    dns_ai_indicator_pill.set_regions([])
+                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_PENDING, "dns_ai")])
             except:
                 pass
 
@@ -33271,6 +35701,45 @@ function FindProxyForURLEx(url, host) {{
                 ai_unlock_enabled = True
             previous = dns_ai_watch_state.get("known")
             dns_ai_watch_state["known"] = system_dns_ai
+            try:
+                _sync_dns_ai_entrance()
+                if (nova_dns_ai.load_personal_token() and not dns_ai_watch_state.get("link_check_busy")):
+                    recheck = (6 * 3600.0 if nova_dns_ai.link_status() == nova_dns_ai.LINK_ACCEPTED
+                               else nova_dns_ai.LINK_RECHECK_SECONDS)
+                    if nova_dns_ai.link_status_age() >= recheck:
+                        dns_ai_watch_state["link_check_busy"] = True
+
+                        def _check_link():
+                            try:
+                                nova_dns_ai.check_personal_link()
+                            finally:
+                                dns_ai_watch_state["link_check_busy"] = False
+                        threading.Thread(target=_check_link, daemon=True, name="NovaDnsAiLinkCheck").start()
+            except Exception:
+                pass
+            # Адреса CDN-входов плавают: там, где DNS-AI ставила сама Nova, раз в несколько часов
+            # проверяем их заново и, если набор сменился, обновляем список серверов Windows.
+            try:
+                due = dns_ai_watch_state.setdefault("entrances_due", now_ts + 120.0)
+                if (now_ts >= due and not dns_ai_watch_state.get("entrances_busy") and system_dns_ai
+                        and get_dns_ai_effective_choice() == "dns_ai"
+                        and nova_dns_ai.has_restore_snapshot(dns_ai_restore_path())):
+                    dns_ai_watch_state["entrances_busy"] = True
+
+                    def _refresh_entrances():
+                        retry = nova_dns_ai.ENTRANCE_REFRESH_SECONDS
+                        try:
+                            if nova_dns_ai.refresh_system_dns(dns_ai_restore_path()).get("changed"):
+                                log_print("[DNS-AI] Адреса входов cf/ru изменились: список серверов Windows обновлён.")
+                        except Exception as error:
+                            retry = 1800.0
+                            log_print(f"[DNS-AI] Адреса входов не обновлены: {error}")
+                        finally:
+                            dns_ai_watch_state["entrances_due"] = time.time() + retry
+                            dns_ai_watch_state["entrances_busy"] = False
+                    threading.Thread(target=_refresh_entrances, daemon=True, name="NovaDnsAiEntrances").start()
+            except Exception:
+                pass
             # Системный DNS переключили при живой Nova: решение по правилам надо
             # принять заново, иначе NRPT продолжит уводить эти имена с канала
             # dns-ai на запасной резолвер (или наоборот, оставит их без подмены).
@@ -33376,6 +35845,7 @@ function FindProxyForURLEx(url, host) {{
                         pending_count += 1
                         if pending_count >= DEBOUNCE_THRESHOLD:
                             last_state = current_state
+                            globals()["_main_indicator_last"] = current_state
                             pending_state = None
                             pending_count = 0
                             try:
@@ -33456,7 +35926,7 @@ function FindProxyForURLEx(url, host) {{
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        main_context_menu = tk.Menu(root, tearoff=0)
+        main_context_menu = tk.Menu(root, **_vpn_menu_options())
         # Пункт «Профили…» снят по просьбе владельца: на главном экране уже есть
         # кнопка «Профили», и второй вход в то же окно ничего не добавлял.
         # toggle_profiles_window_ui никуда не делся - он же открывает окно с
@@ -33469,7 +35939,8 @@ function FindProxyForURLEx(url, host) {{
         # рабочий тракт целиком.
 
         def show_main_context_menu(event):
-            try: 
+            try:
+                main_context_menu.configure(**_vpn_menu_options())
                 main_context_menu.tk_popup(event.x_root, event.y_root)
             except: pass
             finally:
@@ -33499,6 +35970,9 @@ function FindProxyForURLEx(url, host) {{
             try: apply_window_icon(root)
             except: pass
             root.withdraw()
+            # Nothing else would create the icon here, and a hidden window with no icon cannot be reopened.
+            if not tray_show():
+                root.deiconify()
             if IS_DEBUG_MODE: log_print("[Init] Запуск в свернутом режиме (--minimized). Проверьте трей.")
         else:
             try: apply_window_icon(root)
@@ -33534,32 +36008,29 @@ function FindProxyForURLEx(url, host) {{
         run_deferred_startup_repairs()
 
         def _autostart_nova_service():
-            """Стартовать транспорт, если автоподключение не выключено настройкой.
+            """Поднять VPN всегда; маршрутизацию - сразу лишь при включённом автоподключении.
 
-            Ручной путь при выключенном автоподключении - та же кнопка
-            ПОДКЛЮЧИТЬ, что и обычно; отдельного элемента для этого не заводим.
+            Подключение к VPN занимает секунды и десятки секунд, обновление правил
+            маршрутизации - доли секунды. Поэтому при выключенном автоподключении
+            запуск идёт обычным путём, но шаги, направляющие трафик в VPN (системный
+            PAC, NRPT, редирект WinDivert), удерживаются, а ПОДКЛЮЧИТЬ только
+            снимает удержание (engage_routing) и не ждёт туннелей.
             """
-            global awaiting_manual_connect
             try:
                 autoconnect = get_vpn_autoconnect_enabled()
             except Exception:
                 autoconnect = True
-            if autoconnect:
-                start_nova_service()
-                return
-            awaiting_manual_connect = True
-            try:
-                status_label.config(text="ГОТОВ К ЗАПУСКУ", fg="#cccccc")
-            except Exception:
-                pass
-            try:
-                btn_toggle.config(text="ПОДКЛЮЧИТЬ")
-            except Exception:
-                pass
-            try:
-                log_print("[Init] Автоподключение выключено в настройках. Ожидание кнопки ПОДКЛЮЧИТЬ.")
-            except Exception:
-                pass
+            if not autoconnect:
+                hold_routing()
+                try:
+                    btn_toggle.config(text="ПОДКЛЮЧИТЬ")
+                except Exception:
+                    pass
+                try:
+                    log_print("[Init] Автоподключение выключено: VPN поднимается сразу, маршрутизация включится кнопкой ПОДКЛЮЧИТЬ.")
+                except Exception:
+                    pass
+            start_nova_service()
 
         # Запуск ядра после первого paint: окно появляется раньше, сервисы стартуют без заметной задержки.
         root.after_idle(lambda: root.after(250, _autostart_nova_service))
@@ -33571,13 +36042,22 @@ function FindProxyForURLEx(url, host) {{
         # Отдельно от launch_background_tasks и позже неё: это работа для Tk-потока,
         # и она не должна конкурировать с первой отрисовкой.
         root.after(2500, lambda: root.after_idle(precreate_log_window))
+        root.after(3500, lambda: root.after_idle(lambda: toggle_routing_settings_window(precreate=True)))
+        root.after(4500, lambda: root.after_idle(lambda: nova_profiles_ui.precreate_profiles_window(profiles_ui_ctx)))
+        root.after(5500, lambda: root.after_idle(lambda: toggle_appearance_window(precreate=True)))
         
         check_scan_status_loop() 
         
         # FIX: Bind minimize event here, where root is defined
         root.bind("<Unmap>", lambda e: minimize_to_tray(e) if root.state() == 'iconic' else None)
-        
+        # Whatever shows the window again (tray menu, restart, second launch) takes the tray icon down.
+        root.bind("<Map>", lambda e: tray_hide() if e.widget is root else None, add="+")
+
         root.protocol("WM_DELETE_WINDOW", on_closing)
+        if IS_DEBUG_MODE:
+            # Debug runs name whoever holds the Tk thread for >150 ms (resources/nova_stall_monitor.py).
+            with contextlib.suppress(Exception):
+                nova_stall_monitor.StallMonitor(root.after, globals().get("log_print", print)).start()
         root.mainloop()
 
 except Exception as e:

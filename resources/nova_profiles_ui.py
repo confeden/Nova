@@ -32,18 +32,19 @@ Candidates carry private keys in `text`: nothing here logs a candidate or a reco
 """
 
 import inspect
+import nova_proxy
 import os
 import queue
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 __all__ = [
     "open_profiles_window", "toggle_profiles_window", "close_profiles_window", "get_profiles_window",
     "ProfilesWindow", "ImportPreview", "FallbackPillButton", "ThemedScrollbar",
-    "TABS", "TAB_TOR", "TAB_SUBS", "ACTION_LABELS", "TAB_ACTION_ROWS", "TOR_ENTRIES",
+    "TABS", "TAB_TOR", "TAB_SUBS", "TAB_NOVA", "ACTION_LABELS", "TAB_ACTION_ROWS", "TOR_ENTRIES",
     "IMPORT_FILETYPES", "DEFAULT_THEME", "merge_theme", "is_dark_theme", "set_pill_text",
     "format_outcome", "format_row_text", "format_selection_text", "format_runtime_text",
     "format_job_line", "format_tor_status", "format_list_header", "classify_import_candidates",
@@ -57,7 +58,7 @@ GROUP_PROTON = "AWG Proton"
 GROUP_MASQUE = "MASQUE"
 GROUP_VLESS = "VLESS"
 GROUP_CUSTOM = "Custom"
-PROFILE_GROUPS = (GROUP_CLOUDFLARE, GROUP_PROTON, GROUP_MASQUE, GROUP_VLESS, GROUP_CUSTOM)
+PROFILE_GROUPS = (GROUP_CLOUDFLARE, GROUP_MASQUE, GROUP_PROTON, GROUP_CUSTOM)
 # Profile kinds, likewise repeated (nova_profiles.KIND_*): the file's own type, not its folder,
 # decides which helper starts it and therefore which group an import lands in.
 KIND_AWG = "awg"
@@ -66,18 +67,28 @@ KIND_VLESS = "vless"
 # Groups whose profiles the user brought in, so renaming them is theirs to do.
 IMPORTED_GROUPS = (GROUP_CUSTOM, GROUP_VLESS)
 TAB_TOR = "tor"
+# The built-in Nova list has a tab of its own (owner 2026-11-15): its nodes live in the Custom folder
+# and come from the «nova-list» subscription, but they are Nova's, not the owner's, so they are
+# neither «Custom profiles» nor a row of «Подписки». The tab is a view, not a group: what is stored
+# (folder, ids, stats keys) stays "Custom", and its group connect is the Custom group narrowed to the
+# subscription — the same selection the main window's «Nova» item writes (nova_vpn_slots).
+TAB_NOVA = "Nova"
+NOVA_LIST_SUBSCRIPTION = "nova-list"  # nova_subscriptions.NOVA_LIST_ID
+# Tabs that show a profile list (the Nova view included), and those with the sort row.
+PROFILE_TABS = PROFILE_GROUPS + (TAB_NOVA,)
+SORTED_TABS = (GROUP_CUSTOM, TAB_NOVA)
 # The subscriptions tab: URLs that hand out profiles, and how often each is re-downloaded. It has
 # no profile list of its own -- what it brings lands in VLESS and «Custom AWG» -- so it reuses the
 # list panel with rows of its own.
 TAB_SUBS = "subscriptions"
 TABS = (
     (GROUP_CLOUDFLARE, "AWG Cloudflare"),
-    (GROUP_PROTON, "AWG Proton"),
     (GROUP_MASQUE, "MASQUE"),
-    (GROUP_VLESS, "VLESS"),
+    (GROUP_PROTON, "AWG Proton"),
     # The group's folder, its id prefix and everything stored under it stay "Custom"; only the
     # caption says what is in it, because «Custom» alone told the owner nothing.
-    (GROUP_CUSTOM, "Custom AWG"),
+    (GROUP_CUSTOM, "Custom profiles"),
+    (TAB_NOVA, "Nova"),
     (TAB_SUBS, "Подписки"),
     (TAB_TOR, "Tor"),
 )
@@ -102,8 +113,8 @@ ACTION_LABELS = {
     "reissue_masque": "Перевыпустить",
     "delete": "Удалить",
     "rename": "Переименовать",
-    "import_file": "Импорт файла…",
-    "import_clipboard": "Вставить из буфера",
+    "import_file": "Из файла…",
+    "import_clipboard": "Из буфера…",
     "tor_toggle": "Подключить Tor",
     "tor_new_identity": "Новая цепочка",
     "tor_refresh_bridges": "Обновить мосты",
@@ -128,6 +139,8 @@ TAB_ACTION_ROWS = {
     GROUP_MASQUE: (_MAIN_ROW, ("delete",)),
     GROUP_VLESS: (_MAIN_ROW, ("import_file", "import_clipboard", "rename", "delete")),
     GROUP_CUSTOM: (_MAIN_ROW, ("import_file", "import_clipboard", "rename", "delete")),
+    # The list is the subscription's: an import, a rename or a delete would be undone by its next refresh.
+    TAB_NOVA: (_MAIN_ROW,),
     TAB_SUBS: (("sub_add", "sub_interval", "sub_toggle", "sub_refresh", "sub_delete"),),
     TAB_TOR: (("tor_toggle", "tor_new_identity", "tor_refresh_bridges"),),
 }
@@ -157,7 +170,7 @@ TOR_DEFAULT_HTTP_PORT = 1378
 JOB_KIND_BY_GROUP = {GROUP_CLOUDFLARE: "warp", GROUP_PROTON: "proton", GROUP_MASQUE: "masque"}
 # Which job line a tab shows. Subscriptions feed both import groups, so both watch «subs».
 JOB_LINE_BY_GROUP = dict(JOB_KIND_BY_GROUP,
-                         **{GROUP_VLESS: "subs", GROUP_CUSTOM: "subs", TAB_SUBS: "subs"})
+                         **{GROUP_VLESS: "subs", GROUP_CUSTOM: "subs", TAB_NOVA: "subs", TAB_SUBS: "subs"})
 _JOB_NOUNS = {"warp": "Генерация WARP", "proton": "Выпуск Proton", "masque": "Регистрация MASQUE",
               "subs": "Обновление подписок"}
 
@@ -180,24 +193,25 @@ _STATUS_GETTERS = (("get_runtime_status", "runtime", {}), ("job_status", "jobs",
 _REASON_PROFILE_DELETED = "профиль удалён"
 _WARNING_AWG3_MARK = "AWG 3.x"
 
-# nova.pyw SETTINGS_THEME (dark) — used only when ctx.theme lacks a key.
+# Android Aurora defaults, used only when ctx.theme lacks a key.
 DEFAULT_THEME = {
-    "bg": "#0B1410",
-    "panel": "#111B15",
-    "border": "#22402B",
-    "text": "#E5F7E8",
-    "muted": "#93AD98",
-    "pill_on_bg": "#12381D",
-    "pill_on_fg": "#D9FFE1",
-    "pill_off_bg": "#1A241D",
-    "pill_off_fg": "#8DA38F",
+    "bg": "#090817",
+    "panel": "#120D27",
+    "border": "#302449",
+    "text": "#EEF0F8",
+    "muted": "#A8ADD4",
+    "pill_on_bg": "#20382F",
+    "pill_on_fg": "#50C878",
+    "pill_off_bg": "#1A1432",
+    "pill_off_fg": "#A8ADD4",
+    "font_family": "Segoe UI Semibold",
 }
 # Row/notice tones. Dark values are nova.pyw LOG_COLOR_TEXT_*; light ones are darker variants
 # that stay readable on SETTINGS_THEME light panels.
-_TONES_DARK = {"ok": "#47E05F", "fail": "#FF6B6B", "warn": "#E4C05B"}
+_TONES_DARK = {"ok": "#50C878", "fail": "#EF8B93", "warn": "#F4C67E"}
 _TONES_LIGHT = {"ok": "#13A10E", "fail": "#C62828", "warn": "#9A6700"}
-_OUTLINE_ACCENT = "#13A10E"  # nova.pyw OUTLINE_ACCENT_COLOR = MAIN_COLOR_TEXT_NORMAL
-_SCROLL_THUMB_DARK = ("#2D5A37", "#418050")  # nova.pyw ModernScrollbar (thumb, hover)
+_OUTLINE_ACCENT = "#50C878"
+_SCROLL_THUMB_DARK = ("#443660", "#72628F")
 _SCROLL_THUMB_LIGHT = ("#9CC8A5", "#79B487")
 
 _REGISTRY_ATTR = "_nova_profiles_window_ref"
@@ -372,7 +386,7 @@ def _normalize_test_result(result):
     # "skipped": the check did not run (it would cut the live tunnel or could not pass beside it),
     # so it says nothing about the profile.
     return {"ok": bool(result.get("ok")), "ms": ms, "message": str(result.get("message") or "").strip(),
-            "skipped": bool(result.get("skipped")) and not result.get("ok")}
+            "skipped": (bool(result.get("skipped")) or result.get('status') in ('inconclusive', 'cancelled', 'local_error')) and not result.get("ok")}
 
 
 def format_latency(measurement):
@@ -454,7 +468,9 @@ def format_row_text(record, *, live=False, outcome="не проверялся", 
     profile is never both: the two slots are separate helpers on separate ports.
     """
     marker = "● " if live else ("◆ " if reserve else pad)
-    parts = [str(record.get("name") or record.get("id") or "")]
+    parts = [nova_proxy.display_name(record)]
+    if record.get('group') in IMPORTED_GROUPS:
+        parts.append(nova_proxy.protocol_of(record))
     endpoint = str(record.get("endpoint") or "").strip()
     if endpoint and endpoint != parts[0]:
         parts.append(endpoint)
@@ -468,6 +484,17 @@ def format_row_text(record, *, live=False, outcome="не проверялся", 
     return marker + "  ·  ".join(parts)
 
 
+def profile_row_values(record, *, live=False, reserve=False, outcome="не проверялся", is_fatal=None):
+    marker = "● " if live else ("◆ " if reserve else "")
+    fatal, warnings = _issue_split(record, is_fatal)
+    if not record.get('valid', True):
+        outcome = "ошибка: " + (fatal[0] if fatal else (warnings[0] if warnings else "профиль не читается"))
+    elif warnings:
+        outcome += " · ⚠ " + warnings[0]
+    return (marker + nova_proxy.display_name(record), nova_proxy.protocol_of(record),
+            str(record.get('endpoint') or ''), outcome)
+
+
 def format_list_header(group, records, loaded=True):
     if not loaded:
         return "Загрузка списка…"
@@ -479,6 +506,7 @@ def format_list_header(group, records, loaded=True):
             GROUP_MASQUE: "нажмите «Зарегистрировать»",
             GROUP_VLESS: "нажмите «Обновить профили» или вставьте ссылку vless:// из буфера",
             GROUP_CUSTOM: "импортируйте файл или вставьте конфиг из буфера",
+            TAB_NOVA: "нажмите «Обновить профили», чтобы скачать список Nova",
         }
         return f"В группе «{group}» пока нет профилей — {hints.get(group, 'добавьте профиль')}"
     text = f"{group}: {total} {_plural(total, 'профиль', 'профиля', 'профилей')}"
@@ -543,6 +571,8 @@ def format_subscription_row(record, now=None, pad="   ", refreshing=False):
     interval = _as_hours(entry.get("interval_hours"))
     count = max(0, int(_num(entry.get("node_count"))))
     parts = [title, host or "?"]
+    if entry.get("builtin"):
+        parts.append("встроенная")
     if not enabled:
         parts.append("выключена")
     else:
@@ -602,16 +632,18 @@ def format_selection_text(effective, selection=None):
             wanted = str(sel.get("profile") or sel.get("profile_id") or "")
             name = wanted.partition("/")[2] or wanted or "?"
             return f"Профиль «{name}» удалён — используется группа «{group}»"
+        if str(eff.get("subscription") or sel.get("subscription") or "") == NOVA_LIST_SUBSCRIPTION:
+            group = TAB_NOVA
         text = f"Группа «{group}»: Nova перебирает только её профили"
     else:
         # Both imported groups are out of «Авто» (D25), and the line used to name only one of them.
-        text = "Авто: Nova сама выбирает профиль из своих групп; VLESS и Custom AWG — только вручную"
+        text = "Авто: Nova сама выбирает профиль из своих групп; Custom profiles — только вручную"
     if reason:
         text += f" — {reason}"
     return text
 
 
-_BACKEND_NAMES = {"awg": "AWG", "masque": "MASQUE", "vless": "VLESS",
+_BACKEND_NAMES = {"awg": "AWG", "masque": "MASQUE", "vless": "Профиль",
                   "cloudflare": "WARP", "warp-cli": "WARP"}
 
 
@@ -729,7 +761,8 @@ def _selection_key(selection):
     if mode == "profile":
         return mode, group or profile.partition("/")[0], profile
     if mode == "group":
-        return mode, group, ""
+        # The Nova list is the Custom group narrowed to a subscription: a different choice.
+        return mode, group, str(sel.get("subscription") or "").strip()
     return "auto", "", ""
 
 
@@ -840,7 +873,7 @@ class FallbackPillButton(tk.Canvas):
         self._height = int(height)
         self._shape = self.create_polygon(
             _round_rect_points(1, 1, self._width - 2, self._height - 2, 10), smooth=True, width=2)
-        self._text_id = self.create_text(self._width // 2, self._height // 2, text=text, font=("Segoe UI", 8))
+        self._text_id = self.create_text(self._width // 2, self._height // 2, text=text, font=(self._theme["font_family"], 9))
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<Button-1>", lambda _e: self.invoke())
@@ -872,22 +905,25 @@ class FallbackPillButton(tk.Canvas):
         fill = t["pill_on_bg"] if self._selected else t["pill_off_bg"]
         fg = t["pill_on_fg"] if self._selected else t["pill_off_fg"]
         if self._hover:
-            outline = _OUTLINE_ACCENT
+            outline = t.get("accent", _OUTLINE_ACCENT)
         elif self._selected:
             outline = t["border"]
         else:
             outline = fill
         self.itemconfigure(self._shape, fill=fill, outline=outline)
         self.itemconfigure(self._text_id, fill=_lighter_hex(fg, 0.18) if self._hover else fg,
-                           font=("Segoe UI Semibold", 8) if self._hover else ("Segoe UI", 8))
+                           font=(self._theme["font_family"], 9))
 
 
 class ThemedScrollbar(tk.Canvas):
     """nova.pyw ModernScrollbar with SETTINGS_THEME colours; the thumb hides when all rows fit."""
 
     def __init__(self, master, command, theme, dark, width=14):
-        self.bg_color = merge_theme(theme)["panel"]
-        self.thumb_color, self.hover_color = _SCROLL_THUMB_DARK if dark else _SCROLL_THUMB_LIGHT
+        theme = merge_theme(theme)
+        self.bg_color = theme["panel"]
+        thumb, hover = _SCROLL_THUMB_DARK if dark else _SCROLL_THUMB_LIGHT
+        self.thumb_color = theme.get("scrollbar", thumb)
+        self.hover_color = theme.get("scrollbar_hover", hover)
         # height=1: a Canvas otherwise requests ~7 cm and would stretch the list next to it.
         super().__init__(master, bg=self.bg_color, width=width, height=1, highlightthickness=0, bd=0,
                          cursor="sb_v_double_arrow")
@@ -1055,6 +1091,142 @@ def _registry(root):
     return ref
 
 
+class ProfileTable(ttk.Treeview):
+    """Fixed native column headings with the window's existing single-row selection API."""
+
+    COLUMNS = ('profile', 'protocol', 'endpoint', 'ping')
+    HEADINGS = ('Профиль и дата', 'Протокол', 'Адрес и порт', 'Ping')
+
+    def __init__(self, master, theme, font):
+        self._style = ttk.Style(master)
+        self._style_name = f'NovaProfiles{id(self)}.Treeview'
+        self._colors = dict(bg=theme['panel'], fg=theme['text'], selectbackground=theme['pill_on_bg'],
+                            selectforeground=theme['pill_on_fg'], font=font)
+        self._rows, self._texts = [], {}
+        self._profile_columns = None
+        self._column_widths = None
+        super().__init__(master, columns=self.COLUMNS, show='headings', height=12,
+                         selectmode='browse', style=self._style_name)
+        scale = max(1, float(self.tk.call('tk', 'scaling')) * .75)
+        for key, label, width, minimum in zip(self.COLUMNS, self.HEADINGS, (210, 88, 220, 120), (110, 70, 120, 85)):
+            self.heading(key, text=label, anchor='w')
+            self.column(key, width=round(width * scale), minwidth=round(minimum * scale),
+                        stretch=key in ('profile', 'endpoint'), anchor='w')
+        # Vista's native header ignores background colours. Clone only these two
+        # drawable elements from clam; leave the application's ttk theme intact.
+        heading_elements = []
+        for part in ('cell', 'border'):
+            name = f'NovaProfiles{id(self)}.heading.{part}'
+            if name not in self._style.element_names():
+                self._style.element_create(name, 'from', 'clam', 'Treeheading.' + part)
+            heading_elements.append(name)
+        self._style.layout(self._style_name + '.Heading', [
+            (heading_elements[0], {'sticky': 'nswe'}),
+            (heading_elements[1], {'sticky': 'nswe', 'children': [
+                ('Treeheading.padding', {'sticky': 'nswe', 'children': [('Treeheading.text', {'sticky': 'we'})]})]})])
+        self._apply_style()
+
+    def _apply_style(self):
+        c = self._colors
+        linespace = int(self.tk.call('font', 'metrics', c['font'], '-linespace'))
+        self._style.configure(self._style_name, background=c['bg'], fieldbackground=c['bg'],
+                              foreground=c['fg'], font=c['font'], borderwidth=0,
+                              rowheight=max(22, round(linespace * 1.4)))
+        self._style.configure(self._style_name + '.Heading', background=c['bg'], foreground=c['fg'],
+                              font=(c['font'][0], c['font'][1], 'bold'), relief='flat')
+        self._style.map(self._style_name, background=[('selected', c['selectbackground'])],
+                        foreground=[('selected', c['selectforeground'])])
+
+    def configure(self, cnf=None, **kw):
+        if cnf:
+            kw.update(cnf)
+        changed = False
+        for option in tuple(kw):
+            if option in self._colors:
+                self._colors[option] = kw.pop(option)
+                changed = True
+        if changed:
+            self._apply_style()
+        return super().configure(**kw) if kw else None
+
+    config = configure
+
+    def cget(self, key):
+        return self._colors[key] if key in self._colors else super().cget(key)
+
+    def keys(self):
+        return list(super().keys()) + list(self._colors)
+
+    def bind(self, sequence=None, func=None, add=None):
+        return super().bind('<<TreeviewSelect>>' if sequence == '<<ListboxSelect>>' else sequence, func, add)
+
+    def profile_columns(self, enabled):
+        if enabled == self._profile_columns:
+            return
+        if not enabled:
+            self._column_widths = [self.column(key, 'width') for key in self.COLUMNS]
+        elif self._column_widths:
+            for key, width in zip(self.COLUMNS, self._column_widths):
+                self.column(key, width=width)
+        self._profile_columns = enabled
+        super().configure(show='headings' if enabled else '',
+                          displaycolumns=self.COLUMNS if enabled else ('profile',))
+
+    def insert(self, index, text):
+        position = len(self._rows) if index == 'end' else int(index)
+        iid = super().insert('', position, values=(text, '', '', ''))
+        self._rows.insert(position, iid)
+        self._texts[iid] = text
+
+    def set_values(self, index, values):
+        self.item(self._rows[index], values=values)
+
+    def delete(self, first, last=None):
+        start = int(first)
+        end = len(self._rows) if last == 'end' else int(last) + 1 if last is not None else start + 1
+        removed = self._rows[start:end]
+        if removed:
+            super().delete(*removed)
+        for iid in removed:
+            del self._texts[iid]
+        del self._rows[start:end]
+
+    def get(self, first, last=None):
+        if last is None:
+            return self._texts[self._rows[int(first)]]
+        end = len(self._rows) if last == 'end' else int(last) + 1
+        return tuple(self._texts[iid] for iid in self._rows[int(first):end])
+
+    def size(self):
+        return len(self._rows)
+
+    def curselection(self):
+        selected = set(self.selection())
+        return tuple(i for i, iid in enumerate(self._rows) if iid in selected)
+
+    def selection_set(self, first, last=None):
+        end = len(self._rows) if last == 'end' else int(last) + 1 if last is not None else int(first) + 1
+        super().selection_set(self._rows[int(first):end])
+        self.focus(self._rows[int(first)])
+
+    def selection_clear(self, first, last=None):
+        end = len(self._rows) if last == 'end' else int(last) + 1 if last is not None else int(first) + 1
+        super().selection_remove(self._rows[int(first):end])
+
+    def see(self, index):
+        super().see(self._rows[int(index)])
+
+    def itemconfigure(self, index, **kw):
+        color = kw['fg']
+        tag = 'tone-' + color
+        self.tag_configure(tag, foreground=color)
+        self.item(self._rows[int(index)], tags=(tag,))
+
+    def itemcget(self, index, option):
+        tag = self.item(self._rows[int(index)], 'tags')[0]
+        return str(self.tag_configure(tag, 'foreground')) if option == 'fg' else ''
+
+
 class ProfilesWindow:
     """One «Профили» window per Tk root. Create through `open_profiles_window(ctx)`."""
 
@@ -1066,11 +1238,17 @@ class ProfilesWindow:
         self.tones = dict(_TONES_DARK if self.dark else _TONES_LIGHT)
         self.base_dir = os.fspath(getattr(ctx, "base_dir", "") or "")
         self.current_tab = _registry(self.root).get("last_tab") or GROUP_CLOUDFLARE
+        if self.current_tab == GROUP_VLESS:
+            self.current_tab = GROUP_CUSTOM
+        self._sort_mode = _registry(self.root).get('profile_sort', 'ping')
+        self._profile_check_queue = []
+        self._profile_check_active = set()
 
         self._results = queue.Queue()
         self._inflight = 0
         self._drain_after_id = None
         self._tick_after_id = None
+        self._fit_after_id = None
         self._closed = False
         self._refresh_running = False
         self._refresh_again = False
@@ -1144,13 +1322,17 @@ class ProfilesWindow:
     def _pill_width(self, text, min_width=62):
         return max(int(min_width), self._measure(self.font_pill, text) + 22)
 
-    def _make_pill(self, master, text, command, width=None, height=26, min_width=62):
+    def _make_pill(self, master, text, command, width=None, height=28, min_width=62):
         if width is None:
             width = self._pill_width(text, min_width)
         cls = getattr(self.ctx, "pill_button_cls", None)
         if cls is None:
-            return FallbackPillButton(master, text, command, width=width, height=height, theme=self.theme)
-        return cls(master, text, command, width=width, height=height)
+            pill = FallbackPillButton(master, text, command, width=width, height=height, theme=self.theme)
+        else:
+            pill = cls(master, text, command, width=width, height=height)
+        pill._nova_pill = True
+        pill._nova_min_width = width
+        return pill
 
     def _divider(self, parent, pady):
         tk.Frame(parent, bg=self.theme["border"], height=1).pack(fill="x", pady=pady)
@@ -1160,9 +1342,10 @@ class ProfilesWindow:
         root = self.root
         # Font descriptions, not tkinter.font.Font objects: a Font has __del__ that calls into Tcl, and
         # the cyclic GC may run it on a refresh worker (measured: the worker blocked in `font delete`).
-        self.font_title = ("Segoe UI", 10)
-        self.font_text = ("Segoe UI", 9)
-        self.font_pill = ("Segoe UI Semibold", 8)
+        family = t["font_family"]
+        self.font_title = (t.get("heading_family", family), 14, "bold")
+        self.font_text = (family, 9)
+        self.font_pill = (family, 9)
 
         win = tk.Toplevel(root)
         win.withdraw()
@@ -1182,11 +1365,12 @@ class ProfilesWindow:
         win.bind("<Escape>", lambda _e: self.hide())
         win.bind("<Control-KeyPress>", self._on_control_key)
 
-        outer = tk.Frame(win, bg=t["bg"], padx=10, pady=10)
+        outer = tk.Frame(win, bg=t["bg"], padx=12, pady=12)
+        self._outer = outer
         outer.pack(fill="both", expand=True)
 
-        tk.Label(outer, text="Профили", font=self.font_title, bg=t["bg"], fg=t["text"], anchor="w").pack(
-            fill="x", pady=(0, 6))
+        self.title_label = tk.Label(outer, text="Профили", font=self.font_title, bg=t["bg"], fg=t["text"], anchor="w")
+        self.title_label.pack(fill="x", pady=(0, 8))
 
         tabs_row = tk.Frame(outer, bg=t["bg"])
         tabs_row.pack(fill="x")
@@ -1201,9 +1385,9 @@ class ProfilesWindow:
         # under them and the main window's own VPN pill — and two of its three buttons duplicated
         # «Подключить». What remains is the one line that says what is actually in use.
         self.selection_label = self._label(outer, tone="muted")
-        self.selection_label.pack(fill="x", pady=(8, 0))
+        self.selection_label.pack(fill="x", pady=(10, 0))
         self.runtime_label = self._label(outer)
-        self.runtime_label.pack(fill="x", pady=(1, 0))
+        self.runtime_label.pack(fill="x", pady=(2, 0))
 
         self._divider(outer, (8, 8))
 
@@ -1242,8 +1426,8 @@ class ProfilesWindow:
                     self.action_pills[key][action] = pill
 
         bottom = tk.Frame(outer, bg=t["bg"])
-        bottom.pack(fill="x", pady=(10, 0))
-        self.close_pill = self._make_pill(bottom, "Закрыть", self.hide, width=74)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.close_pill = self._make_pill(bottom, "Закрыть", self.hide, width=76)
         self.close_pill.pack(side="right")
         self.notice_label = self._label(bottom, tone="muted")
         self.notice_label.pack(side="left", fill="x", expand=True)
@@ -1264,27 +1448,124 @@ class ProfilesWindow:
         self._marker_pad = " " * max(1, round(self._measure(self.font_text, "● ") / space))
         self.select_tab(self.current_tab if self.current_tab in dict(TABS) else GROUP_CLOUDFLARE)
 
+    def apply_theme(self, theme):
+        """Repaint the live window without replacing its selection, jobs or import preview."""
+        if not self.alive():
+            return
+        previous = dict(self.theme)
+        old_tones = dict(self.tones)
+        self.theme = merge_theme(theme)
+        self.dark = is_dark_theme(self.theme)
+        self.tones = dict(_TONES_DARK if self.dark else _TONES_LIGHT)
+        family = self.theme["font_family"]
+        self.font_title = (self.theme.get("heading_family", family), 14, "bold")
+        self.font_text = (family, 9)
+        self.font_pill = (family, 9)
+        self._fit_cache.clear()
+        mapping = {value: self.theme[key] for key, value in previous.items()
+                   if key in self.theme and value.startswith("#")}
+        mapping.update({value: self.tones[key] for key, value in old_tones.items()})
+        radius = theme.get("radius", 12) if isinstance(theme, dict) else 12
+        radius = max(0, min(12, radius)) if isinstance(radius, int) else 12
+
+        def repaint(widget):
+            options = widget.keys()
+            for option in ("bg", "fg", "insertbackground", "highlightbackground", "highlightcolor",
+                           "selectbackground", "selectforeground", "activebackground", "activeforeground"):
+                if option in options:
+                    value = str(widget.cget(option))
+                    if value in mapping:
+                        widget.configure(**{option: mapping[value]})
+            if "font" in options:
+                current = widget.cget("font")
+                size = self.root.tk.call("font", "actual", current, "-size")
+                weight = self.root.tk.call("font", "actual", current, "-weight")
+                heading = widget is self.title_label or getattr(widget, "_nova_heading", False)
+                widget.configure(font=(self.font_title[0] if heading else family, size, weight))
+            if getattr(widget, "_nova_pill", False):
+                if isinstance(widget, FallbackPillButton):
+                    widget._theme = dict(self.theme)
+                width = max(widget._nova_min_width, self._pill_width(widget.itemcget(widget._text_id, "text")))
+                height = int(widget.cget("height"))
+                widget.configure(width=width, bg=self.theme["bg"])
+                widget._width = width
+                widget.itemconfigure(widget._text_id, font=self.font_pill)
+                widget.coords(widget._text_id, width / 2, height / 2)
+                if isinstance(widget, FallbackPillButton):
+                    widget.coords(widget._shape, *_round_rect_points(1, 1, width - 2, height - 2, radius))
+                if hasattr(widget, "_base_font"):
+                    widget._base_font = self.font_pill
+                    widget._hover_font = self.font_pill
+                    widget._radius = radius
+                    for item in (widget._fill_id, widget._outline_id):
+                        widget.coords(item, width / 2, height / 2)
+                render = getattr(widget, "_render", None)
+                if callable(render):
+                    render()
+            if isinstance(widget, tk.Listbox):
+                widget.configure(bg=self.theme["panel"], fg=self.theme["text"],
+                                 selectbackground=self.theme["pill_on_bg"],
+                                 selectforeground=self.theme["pill_on_fg"])
+            if isinstance(widget, ThemedScrollbar):
+                thumb, hover = _SCROLL_THUMB_DARK if self.dark else _SCROLL_THUMB_LIGHT
+                widget.bg_color = self.theme["panel"]
+                widget.thumb_color = self.theme.get("scrollbar", thumb)
+                widget.hover_color = self.theme.get("scrollbar_hover", hover)
+                widget.configure(bg=widget.bg_color)
+                widget._draw()
+            if isinstance(widget, tk.Toplevel):
+                apply_title_bar_theme(widget, self.dark)
+            for child in widget.winfo_children():
+                repaint(child)
+
+        top = self.listbox.yview()[0]
+        repaint(self.win)
+        self.listbox.configure(bg=self.theme['panel'], fg=self.theme['text'], font=self.font_text,
+                               selectbackground=self.theme['pill_on_bg'], selectforeground=self.theme['pill_on_fg'])
+        if self._row_signature:
+            for index, (_row_id, _text, tone) in enumerate(self._row_signature[1]):
+                self.listbox.itemconfigure(index, fg=self._tone_color(tone))
+        if self._preview is not None and self._preview.alive():
+            for index in range(len(self._preview.rows)):
+                self._preview.listbox.itemconfigure(index, fg=self._preview._row_color(index))
+        self.win.update_idletasks()
+        self._tor_caption_width = self._tor_caption.winfo_reqwidth()
+        space = max(1, self._measure(self.font_text, " "))
+        self._marker_pad = " " * max(1, round(self._measure(self.font_text, "● ") / space))
+        self._min_content_px = max(self._min_content_px, self._outer.winfo_reqwidth() - self._outer_pad_px)
+        self.win.minsize(max(self.win.minsize()[0], self.win.winfo_reqwidth()), 1)
+        self._apply_content_width(max(self._min_content_px, self.win.winfo_width() - self._outer_pad_px))
+        self._set_label(self.notice_label, self._notice_text, self._notice_tone, max_px=self._notice_px)
+        self._render_all()
+        self.listbox.yview_moveto(top)
+        self._call_ctx_quiet("place_window", self.win)
+
     def _build_list_panel(self, panel):
         t = self.theme
         self.list_header = self._label(panel)
-        self.list_header.pack(fill="x", pady=(0, 5))
+        self.list_header.pack(fill="x", pady=(0, 6))
+        self.sort_row = tk.Frame(panel, bg=self.theme['bg'])
+        sort_label = self._label(self.sort_row)
+        sort_label.configure(text='Сортировка:')
+        sort_label.pack(side='left', padx=(0, 6))
+        self.sort_pills = {}
+        for key, caption in (('protocol', 'По протоколу'), ('ping', 'По ping'), ('name', 'По алфавиту')):
+            pill = self._make_pill(self.sort_row, caption, lambda k=key: self._set_sort(k), min_width=60)
+            pill.pack(side='left', padx=(0, 4))
+            self.sort_pills[key] = pill
         box = tk.Frame(panel, bg=t["panel"], highlightthickness=1, highlightbackground=t["border"],
                        highlightcolor=t["border"], bd=0)
         box.pack(fill="both", expand=True)
-        self.listbox = tk.Listbox(
-            box, height=12, width=62, activestyle="none", exportselection=False, selectmode="browse",
-            bg=t["panel"], fg=t["text"], selectbackground=t["pill_on_bg"], selectforeground=t["pill_on_fg"],
-            highlightthickness=0, relief="flat", bd=0, font=self.font_text,
-        )
+        self.listbox = ProfileTable(box, t, self.font_text)
         self.scrollbar = ThemedScrollbar(box, self.listbox.yview, t, self.dark)
         self.listbox.configure(yscrollcommand=self.scrollbar.set)
         self.scrollbar.pack(side="right", fill="y", pady=2)
-        self.listbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
         self.listbox.bind("<<ListboxSelect>>", self._on_list_select)
         self.listbox.bind("<Delete>", lambda _e: self._dispatch_action("delete")
                           if "delete" in self.action_pills.get(self.current_tab, {}) else None)
         self.job_label = self._label(panel, tone="muted")
-        self.job_label.pack(fill="x", pady=(5, 0))
+        self.job_label.pack(fill="x", pady=(6, 0))
 
     def _build_tor_panel(self, panel):
         t = self.theme
@@ -1293,10 +1574,11 @@ class ProfilesWindow:
         caption = tk.Label(entry_row, text="Вход", width=10, anchor="w", bg=t["bg"], fg=t["text"],
                            font=self.font_text)
         caption.pack(side="left")
+        self._tor_caption = caption
         self.tor_entry_pills = {}
         for index, (entry, label) in enumerate(TOR_ENTRIES):
             pill = self._make_pill(entry_row, label, lambda e=entry: self._on_tor_entry(e), min_width=46)
-            pill.pack(side="left", padx=(0 if index == 0 else 4, 0))
+            pill.pack(side="left", padx=(0 if index == 0 else 6, 0))
             self.tor_entry_pills[entry] = pill
         self.tor_labels = {}
         for key, text in (("state", "Состояние"), ("progress", ""), ("bridges", "Мосты"), ("ports", "Порты"),
@@ -1327,6 +1609,16 @@ class ProfilesWindow:
         self._apply_content_width(content_px)
         self._set_label(self.notice_label, self._notice_text, self._notice_tone, max_px=self._notice_px)
         self._render_all()
+
+    def _schedule_content_fit(self):
+        if self._fit_after_id is None:
+            self._fit_after_id = self.root.after_idle(self._fit_visible_content)
+
+    def _fit_visible_content(self):
+        self._fit_after_id = None
+        if self.alive():
+            self.win.update_idletasks()
+            self.place()
 
     # -- small helpers -------------------------------------------------------------------
 
@@ -1497,7 +1789,6 @@ class ProfilesWindow:
     def show(self):
         if not self.alive():
             return
-        self._render_all()
         self.refresh_now()
         try:
             self.win.update_idletasks()
@@ -1505,7 +1796,14 @@ class ProfilesWindow:
             return
         self.place()
         try:
+            # Mapped fully transparent and made opaque after Tk painted every child: no visible repaint.
+            try:
+                self.win.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
             self.win.deiconify()
+            self.win.update_idletasks()
+            self.win.after(45, self._make_opaque)
         except tk.TclError:
             return
         if not self._title_bar_done:
@@ -1519,6 +1817,13 @@ class ProfilesWindow:
         # so the figures are measured then rather than on a timer nobody is watching. `force=False`
         # keeps a figure measured in the last few minutes, so re-opening costs nothing.
         self._sweep_current_tab()
+
+    def _make_opaque(self):
+        try:
+            if self.win.winfo_exists():
+                self.win.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
 
     def hide(self):
         if self._preview is not None:
@@ -1570,6 +1875,7 @@ class ProfilesWindow:
         self._cancel_after(self._tick_after_id)
         self._cancel_after(self._drain_after_id)
         self._cancel_after(self._latency_poll_after_id)
+        self._cancel_after(self._fit_after_id)
         self._tick_after_id = None
         self._drain_after_id = None
         self._latency_poll_after_id = None
@@ -1747,6 +2053,8 @@ class ProfilesWindow:
         return {"mode": mode, "group": group if mode != "auto" else "", "profile_id": profile, "reason": ""}
 
     def _render_all(self):
+        if self.current_tab not in SORTED_TABS:
+            self.sort_row.pack_forget()
         if not self.alive():
             return
         selection, effective = self._selection_pair()
@@ -1762,8 +2070,47 @@ class ProfilesWindow:
             self._render_list()
             self._render_job_line()
 
+    @staticmethod
+    def _tab_groups(group):
+        """The stored groups a tab (or a selection's group) draws from."""
+        if group in (GROUP_CUSTOM, GROUP_VLESS, TAB_NOVA):
+            return (GROUP_CUSTOM, GROUP_VLESS)
+        return (group,)
+
+    def _is_nova_record(self, profile_id):
+        """True when `profile_id` is a node of the built-in Nova list (per the last snapshot)."""
+        for record in self._snapshot.get('profiles') or ():
+            if isinstance(record, dict) and record.get('id') == profile_id:
+                return record.get('subscription') == NOVA_LIST_SUBSCRIPTION
+        return False
+
     def _records_for(self, group):
-        return [r for r in self._snapshot.get("profiles") or [] if isinstance(r, dict) and r.get("group") == group]
+        profiles = [r for r in self._snapshot.get('profiles') or [] if isinstance(r, dict)]
+        if group == TAB_NOVA:
+            records = [r for r in nova_proxy.group_records(profiles, GROUP_CUSTOM)
+                       if r.get('subscription') == NOVA_LIST_SUBSCRIPTION]
+        else:
+            records = nova_proxy.group_records(profiles, group)
+            if group == GROUP_CUSTOM:
+                records = [r for r in records if r.get('subscription') != NOVA_LIST_SUBSCRIPTION]
+        if group not in SORTED_TABS:
+            return records
+        return nova_proxy.sort_records(records, self._sort_mode, self._snapshot.get('stats'),
+                                       order=self._nova_list_order(records))
+
+    def _nova_list_order(self, records):
+        """{profile_id: position in the Nova list} for its never-measured rows (page order)."""
+        for sub in self._snapshot.get('subs') or ():
+            if isinstance(sub, dict) and sub.get('id') == 'nova-list':
+                position = {identity: index for index, identity in enumerate(sub.get('page_order') or ())}
+                return {r.get('id'): position[r.get('fingerprint')] for r in records
+                        if r.get('subscription') == 'nova-list' and r.get('fingerprint') in position}
+        return {}
+
+    def _set_sort(self, mode):
+        self._sort_mode = mode
+        _registry(self.root)['profile_sort'] = mode
+        self._render_list()
 
     def _is_fatal_fn(self):
         module = sys.modules.get("nova_profiles")
@@ -1781,6 +2128,12 @@ class ProfilesWindow:
 
     def _render_list(self):
         group = self.current_tab
+        if group in SORTED_TABS:
+            self.sort_row.pack(fill='x', before=self.listbox.master, pady=(0, 6))
+            for key, pill in self.sort_pills.items():
+                pill.set_selected(key == self._sort_mode)
+        else:
+            self.sort_row.pack_forget()
         records = self._records_for(group)
         self._set_label(self.list_header, format_list_header(group, records, self._snapshot.get("loaded")))
         live_id, connected = self._live_profile_id()
@@ -1788,6 +2141,7 @@ class ProfilesWindow:
         stats = self._snapshot.get("stats") or {}
         is_fatal = self._is_fatal_fn()
         rows = []
+        columns = {}
         for record in records:
             pid = record.get("id")
             probing = pid in self._latency_active
@@ -1798,6 +2152,8 @@ class ProfilesWindow:
             reserve = bool(reserve_id) and pid == reserve_id
             text = format_row_text(record, live=live, outcome=outcome, pad=self._marker_pad,
                                    is_fatal=is_fatal, reserve=reserve)
+            columns[pid] = profile_row_values(record, live=live, outcome=outcome,
+                                              is_fatal=is_fatal, reserve=reserve)
             if not record.get("valid", True):
                 tone = "fail"
             elif probing:
@@ -1813,7 +2169,7 @@ class ProfilesWindow:
             else:
                 tone = "normal"
             rows.append((pid, text, tone))
-        self._fill_listbox(group, rows)
+        self._fill_listbox(group, rows, columns=columns)
 
     def _latency_of(self, profile_id, stats):
         """This window's own measurement of a profile, or the one Nova recorded while connecting.
@@ -1841,7 +2197,10 @@ class ProfilesWindow:
 
     def _render_subs(self):
         """The «Подписки» tab, in the same listbox the profile tabs use."""
-        records = list(self._snapshot.get("subs") or [])
+        # The built-in Nova list is not the owner's subscription: it has its own tab and cannot be
+        # removed, so this tab lists only what the owner added.
+        records = [r for r in self._snapshot.get("subs") or []
+                   if isinstance(r, dict) and r.get("id") != NOVA_LIST_SUBSCRIPTION]
         loaded = bool(self._snapshot.get("subs_loaded"))
         self._set_label(self.list_header, format_subs_header(records, loaded))
         running = bool((self._snapshot.get("jobs") or {}).get("subs", {}).get("running"))
@@ -1854,10 +2213,15 @@ class ProfilesWindow:
             rows.append((sub_id, text, tone))
         self._fill_listbox(TAB_SUBS, rows)
 
-    def _fill_listbox(self, key, rows):
+    def _fill_listbox(self, key, rows, columns=None):
         """Draw `[(row_id, text, tone)]`, keeping the scroll position and the selection."""
         signature = (key, tuple(rows))
         lb = self.listbox
+        lb.profile_columns(columns is not None)
+        height = min(12, max(4, len(rows)))
+        if int(lb.cget("height")) != height:
+            lb.configure(height=height)
+            self._schedule_content_fit()
         wanted = self._selected_ids.get(key)
         if signature != self._row_signature:
             same = bool(self._row_signature) and self._row_signature[0] == key
@@ -1865,6 +2229,8 @@ class ProfilesWindow:
             lb.delete(0, "end")
             for index, (_row_id, text, tone) in enumerate(rows):
                 lb.insert("end", text)
+                if columns is not None:
+                    lb.set_values(index, columns[_row_id])
                 lb.itemconfigure(index, fg=self._tone_color(tone))
             self._row_ids = [row_id for row_id, _text, _tone in rows]
             self._row_signature = signature
@@ -1963,21 +2329,28 @@ class ProfilesWindow:
         for key, pill in self.tab_pills.items():
             pill.set_selected(key == tab)
         if tab == TAB_TOR:
-            self.tor_panel.tkraise()
+            self.list_panel.grid_remove()
+            self.tor_panel.grid()
         else:
             # The subscriptions tab borrows the list panel: its rows are subscriptions, not
             # profiles, and `_row_ids` then holds subscription ids — every reader of it goes
             # through `_selected_sub`/`_selected_record`, which check the tab first.
-            self.list_panel.tkraise()
+            self.tor_panel.grid_remove()
+            self.list_panel.grid()
             self._row_signature = None
             self._reveal_ids[tab] = self._selected_ids.get(tab)
-        self.action_frames[tab].tkraise()
+        for key, frame in self.action_frames.items():
+            if key == tab:
+                frame.grid()
+            else:
+                frame.grid_remove()
         self._render_all()
+        self._schedule_content_fit()
         self._sweep_current_tab()
 
     def _sweep_current_tab(self):
         """Measure the visible group in the background, unless its figures are still fresh."""
-        if self.current_tab not in PROFILE_GROUPS:
+        if self.current_tab not in PROFILE_TABS:
             return
         records = self._records_for(self.current_tab)
         if records:
@@ -1991,7 +2364,11 @@ class ProfilesWindow:
     def select_profile(self, profile_id):
         """Select a row by id (switches to its group tab)."""
         group = str(profile_id or "").partition("/")[0]
-        if group not in PROFILE_GROUPS:
+        if group == GROUP_VLESS:
+            group = GROUP_CUSTOM
+        if group == GROUP_CUSTOM and self._is_nova_record(profile_id):
+            group = TAB_NOVA
+        if group not in PROFILE_TABS:
             return False
         self._selected_ids[group] = profile_id
         self._reveal_ids[group] = profile_id
@@ -2002,7 +2379,7 @@ class ProfilesWindow:
         return profile_id in self._row_ids
 
     def _selected_record(self):
-        if self.current_tab not in PROFILE_GROUPS:
+        if self.current_tab not in PROFILE_TABS:
             return None
         selection = self.listbox.curselection()
         wanted = None
@@ -2069,7 +2446,10 @@ class ProfilesWindow:
         if mode == "profile":
             return live_id == profile
         if mode == "group":
-            return bool(live_id) and live_id.partition("/")[0] == group
+            if not live_id or live_id.partition("/")[0] not in self._tab_groups(group):
+                return False
+            # `profile` holds the group's subscription here (`_selection_key`).
+            return self._is_nova_record(live_id) == (profile == NOVA_LIST_SUBSCRIPTION)
         return True
 
     def _apply_selection(self, selection, notice):
@@ -2088,10 +2468,18 @@ class ProfilesWindow:
 
     def _on_connect_group(self):
         group = self.current_tab
-        if group not in PROFILE_GROUPS:
+        if group not in PROFILE_TABS:
             self._notice("Откройте вкладку группы профилей, чтобы выбрать группу", "warn")
             return
         valid = [r for r in self._records_for(group) if r.get("valid", True)]
+        if group == TAB_NOVA:
+            if not valid and self._snapshot.get("loaded"):
+                self._notice("Список Nova пуст — нажмите «Обновить профили»", "warn")
+                return
+            self._apply_selection({"version": 1, "mode": "group", "group": GROUP_CUSTOM,
+                                   "subscription": NOVA_LIST_SUBSCRIPTION},
+                                  "Список «Nova» (Auto): Nova промерит узлы и начнёт с самого быстрого")
+            return
         if group in IMPORTED_GROUPS and not valid and self._snapshot.get("loaded"):
             # The issued groups fill themselves when they are chosen empty; an imported one cannot —
             # nothing will arrive unless the user imports it or a subscription brings it.
@@ -2112,7 +2500,7 @@ class ProfilesWindow:
         """
         record = self._selected_record()
         if record is None:
-            if self.current_tab in PROFILE_GROUPS:
+            if self.current_tab in PROFILE_TABS:
                 self._on_connect_group()
             else:
                 self._notice("Выберите профиль в списке", "warn")
@@ -2129,6 +2517,9 @@ class ProfilesWindow:
         if record is None:
             self._notice("Выберите профиль в списке", "warn")
             return
+        self._begin_profile_check(record)
+
+    def _begin_profile_check(self, record):
         pid = str(record.get("id"))
         if not record.get("valid", True):
             self._notice(f"Профиль «{record.get('name')}» с ошибками: {self._first_issue(record)}", "fail")
@@ -2173,6 +2564,8 @@ class ProfilesWindow:
         if self._tests.get(token.profile_id) is not token:
             return
         self._tests.pop(token.profile_id, None)
+        self._profile_check_active.discard(token.profile_id)
+        self._pump_profile_checks()
         normalized = _normalize_test_result(result)
         name = token.profile_id.partition("/")[2] or token.profile_id
         if normalized["skipped"]:
@@ -2200,18 +2593,22 @@ class ProfilesWindow:
                 continue
             expired = True
             self._tests.pop(pid, None)
+            self._profile_check_active.discard(pid)
             self._inflight = max(0, self._inflight - 1)
             self._test_results[pid] = ({"ok": False, "ms": None, "message": "нет ответа"}, time.time())
             self._notice(f"«{pid.partition('/')[2] or pid}»: проверка не ответила за "
                          f"{int(TEST_RESULT_TIMEOUT_S // 60)} мин", "fail")
             self._log(f"[Profiles] Проверка профиля «{pid}» не вернула результат за {int(TEST_RESULT_TIMEOUT_S)} с.")
-        if expired and self.alive() and self.current_tab in PROFILE_GROUPS:
+        if expired and self.alive() and self.current_tab in PROFILE_TABS:
+            self._pump_profile_checks()
             self._render_list()
 
     def _on_folder(self):
         group = self.current_tab
-        if group not in PROFILE_GROUPS:
+        if group not in PROFILE_TABS:
             return
+        if group == TAB_NOVA:
+            group = GROUP_CUSTOM  # the Nova list's files live in the Custom folder
         if not callable(getattr(self.ctx, "open_folder", None)):
             self._notice("Открытие папки недоступно в этой сборке Nova", "warn")
             return
@@ -2326,6 +2723,9 @@ class ProfilesWindow:
         if record is None:
             self._notice("Выберите подписку в списке", "warn")
             return
+        if record.get("builtin"):
+            self._notice("Nova list — встроенная подписка, удалить её нельзя", "warn")
+            return
         sub_id = str(record.get("id") or "")
         title = str(record.get("name") or sub_id)
         count = int(_num(record.get("node_count")))
@@ -2394,6 +2794,8 @@ class ProfilesWindow:
         now = time.time()
         targets = {}
         for record in records or []:
+            if nova_proxy.uses_udp_transport(record):
+                continue  # A closed TCP port says nothing about a QUIC/WireGuard profile.
             pid = str(record.get("id") or "")
             endpoint = str(record.get("endpoint") or "").strip()
             if not pid or not endpoint:
@@ -2409,7 +2811,7 @@ class ProfilesWindow:
             if not host:
                 host, port = endpoint, ""
             ports = LATENCY_FALLBACK_PORTS
-            if record.get("kind") == "vless" and port.isdigit():
+            if record.get("kind") in ('vless', nova_proxy.KIND) and port.isdigit():
                 # The node's own port is the one its traffic uses, so it is also the honest probe.
                 ports = (int(port),)
             targets[pid] = (host, ports)
@@ -2522,7 +2924,7 @@ class ProfilesWindow:
             # The sweep is over and something never reported its end: the rows must not stay marked.
             self._latency_active.clear()
             changed = True
-        if changed and self.current_tab in PROFILE_GROUPS:
+        if changed and self.current_tab in PROFILE_TABS:
             self._render_list()
 
     def _on_latency_done(self, measured):
@@ -2552,6 +2954,24 @@ class ProfilesWindow:
             self._notice(f"Отвечают {reachable} из {len(measured)}", "ok" if reachable else "warn")
         self._render_all()
 
+    def _pump_profile_checks(self):
+        while self._profile_check_queue and len(self._profile_check_active) < 3:
+            record = self._profile_check_queue.pop(0)
+            pid = str(record.get('id') or '')
+            if pid in self._tests:
+                continue
+            self._begin_profile_check(record)
+            if pid in self._tests:
+                self._profile_check_active.add(pid)
+            else:
+                self._profile_check_queue.clear()
+                break
+        busy = bool(self._profile_check_queue or self._profile_check_active)
+        for tab in SORTED_TABS:
+            pill = self.action_pills.get(tab, {}).get('test_list')
+            if pill is not None:
+                set_pill_text(pill, 'Остановить' if busy else ACTION_LABELS['test_list'])
+
     def _on_test_list(self):
         """«Проверить список»: measure every profile of the tab, cheaply.
 
@@ -2564,11 +2984,26 @@ class ProfilesWindow:
         few hundred needs; «Проверить» stays the way to prove one of them carries traffic.
         """
         group = self.current_tab
-        if group not in PROFILE_GROUPS:
+        if group not in PROFILE_TABS:
             return
         records = self._records_for(group)
         if not records:
             self._notice(f"В группе «{group}» нет профилей", "warn")
+            return
+        modern = [r for r in records if r.get('kind') in (KIND_VLESS, nova_proxy.KIND) and r.get('valid', True)]
+        if group in SORTED_TABS and modern:
+            if self._profile_check_queue or self._profile_check_active:
+                self._profile_check_queue.clear()
+                self._notice('Очередь остановлена; текущие проверки завершатся', 'muted')
+                self._pump_profile_checks()
+                return
+            self._profile_check_queue = list(modern)
+            self._pump_profile_checks()
+            self._notice(f'HTTPS-проверка {len(modern)} профилей через отдельные локальные прокси', 'muted')
+            # WireGuard keys are not mass-probed: that would disrupt live single-session peers.
+            remaining = [r for r in records if r.get('kind') not in (KIND_VLESS, nova_proxy.KIND)]
+            if remaining:
+                self._start_latency_sweep(remaining, reason='список', force=True, limit=LATENCY_LIST_LIMIT)
             return
         if not callable(getattr(self.ctx, "measure_latency", None)):
             self._notice("Проверка списка недоступна в этой сборке Nova", "warn")
@@ -2600,7 +3035,7 @@ class ProfilesWindow:
         if kind:
             self._on_job(kind, force=bool(self._records_for(group)))
             return
-        if group in (GROUP_VLESS, GROUP_CUSTOM):
+        if group in (GROUP_VLESS, GROUP_CUSTOM, TAB_NOVA):
             if not callable(getattr(self.ctx, "refresh_subscriptions", None)):
                 self._notice("Обновление подписок недоступно в этой сборке Nova", "warn")
                 return
@@ -2738,6 +3173,8 @@ class ProfilesWindow:
                 # The renamed profile's own group, not «Custom»: renaming a VLESS node used to move
                 # the cursor on the Custom tab, where the node is not.
                 target = str(record.get("group") or "") or new_id.partition("/")[0] or GROUP_CUSTOM
+                if target == GROUP_VLESS:
+                    target = GROUP_CUSTOM
                 self._selected_ids[target] = new_id
                 self._reveal_ids[target] = new_id
             final = new_id.partition("/")[2] or new_name
@@ -2958,24 +3395,27 @@ class ImportPreview:
         top.protocol("WM_DELETE_WINDOW", self.close)
         top.bind("<Escape>", lambda _e: self.close())
 
-        outer = tk.Frame(top, bg=t["bg"], padx=10, pady=10)
+        outer = tk.Frame(top, bg=t["bg"], padx=12, pady=12)
         outer.pack(fill="both", expand=True)
         total = len(self.rows)
         new = sum(1 for r in self.rows if r["status"] == "new")
-        tk.Label(outer, text=f"Найдено профилей: {total} · новых: {new}", font=view.font_title, bg=t["bg"],
-                 fg=t["text"], anchor="w").pack(fill="x")
+        title = tk.Label(outer, text="Импорт профилей", font=view.font_title, bg=t["bg"], fg=t["text"], anchor="w")
+        title._nova_heading = True
+        title.pack(fill="x")
+        tk.Label(outer, text=f"Найдено: {total}  ·  новых: {new}", font=view.font_text, bg=t["bg"],
+                 fg=t["muted"], anchor="w").pack(fill="x", pady=(4, 0))
         # The group follows the kind, not the button: a vless:// link goes to «VLESS» and a
         # wg-quick block to «Custom», and one paste can carry both.
         groups = []
         for row in self.rows:
             candidate = row.get("candidate") if isinstance(row, dict) else None
-            group = GROUP_VLESS if (candidate or {}).get("kind") == KIND_VLESS else GROUP_CUSTOM
+            group = GROUP_CUSTOM
             if group not in groups:
                 groups.append(group)
         where = " и ".join(f"«{g}»" for g in groups) or f"«{GROUP_CUSTOM}»"
         tk.Label(outer, text=f"Отмеченные попадут в {'группы' if len(groups) > 1 else 'группу'} {where}. "
                              "Режим подключения не меняется.",
-                 font=view.font_text, bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", pady=(2, 6))
+                 font=view.font_text, bg=t["bg"], fg=t["muted"], anchor="w").pack(fill="x", pady=(4, 8))
 
         box = tk.Frame(outer, bg=t["panel"], highlightthickness=1, highlightbackground=t["border"], bd=0)
         box.pack(fill="both", expand=True)
@@ -2987,7 +3427,7 @@ class ImportPreview:
         scrollbar = ThemedScrollbar(box, self.listbox.yview, t, view.dark)
         self.listbox.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y", pady=2)
-        self.listbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
 
         self._checked = {i for i, row in enumerate(self.rows) if row["status"] == "new"}
         for index in range(total):
@@ -3002,7 +3442,7 @@ class ImportPreview:
 
         buttons = tk.Frame(outer, bg=t["bg"])
         buttons.pack(fill="x", pady=(8, 0))
-        self.cancel_pill = view._make_pill(buttons, "Отмена", self.close, width=74)
+        self.cancel_pill = view._make_pill(buttons, "Отмена", self.close, width=76)
         self.cancel_pill.pack(side="right")
         width = max(view._pill_width("Импортировать 999"), 110)
         self.import_pill = view._make_pill(buttons, self._button_text(), self._on_import, width=width)
@@ -3124,32 +3564,9 @@ class ImportPreview:
 
 # --------------------------------------------------------------------------------------------
 # Entry points
-
-
-def _bind_root_alignment(root, ref):
-    if ref.get("configure_bound"):
-        return
-
-    def on_configure(event):
-        if getattr(event, "widget", None) is not root:
-            return
-        view = ref.get("view")
-        if view is None or ref.get("align_pending") or not view.is_visible():
-            return
-        ref["align_pending"] = True
-
-        def align():
-            ref["align_pending"] = False
-            if view.is_visible():
-                view.place()
-
-        try:
-            root.after_idle(align)
-        except tk.TclError:
-            ref["align_pending"] = False
-
-    root.bind("<Configure>", on_configure, add="+")
-    ref["configure_bound"] = True
+#
+# The window is placed when it is shown (ProfilesWindow.show -> place). It is NOT re-placed on every <Configure>
+# of Nova's main window: that recalculated its side on every pixel of a drag and made the main window shake.
 
 
 def get_profiles_window(ctx):
@@ -3157,6 +3574,17 @@ def get_profiles_window(ctx):
     ref = _registry(ctx.root)
     view = ref.get("view")
     return view if view is not None and view.alive() else None
+
+
+def precreate_profiles_window(ctx):
+    """Build and populate offscreen; all filesystem/status reads use the existing worker."""
+    ref = _registry(ctx.root)
+    view = ref.get("view")
+    if view is None or not view.alive():
+        view = ProfilesWindow(ctx)
+        ref["view"] = view
+        view.refresh_now()
+    return view
 
 
 def open_profiles_window(ctx):
@@ -3173,7 +3601,6 @@ def open_profiles_window(ctx):
         return view
     view = ProfilesWindow(ctx)
     ref["view"] = view
-    _bind_root_alignment(root, ref)
     view.show()
     return view
 

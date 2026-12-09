@@ -26,7 +26,10 @@ except Exception:
 
 APP_NAME = "Nova"
 APP_EXE = "Nova.exe"
-INSTALLER_EXE = "NovaSetup.exe"
+# Only the versioned installer is built (owner 2026-11-15): no plain NovaSetup.exe copy any more. Nova up to
+# 1.45 looked for an asset called exactly that, so a release without it is invisible to those clients;
+# 1.46+ reads NovaSetup-<version>.exe.
+INSTALLER_EXE_VERSIONED = "NovaSetup-{version}.exe"
 ISS_TEMPLATE = "NovaInstaller.iss"
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -123,8 +126,14 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # nova_vpn_slots.py: tcp_proxy.py and tgrelay/transport.py read the two-slot egress state through it
 # (which egress the reserve is, whether the primary exits abroad). Missing, they fall back to the
 # pre-1.39 routing in silence -- so it must be listed here, not merely present in the tree.
+# nova_unlisted_route.py: tcp_proxy.py imports it for the 1376 decision proxy (D75); absent, the proxy is silently off.
+# nova_dns_ai.py and nova_exit_probe.py: nova_routing_profiles.py (imported by tcp_proxy.py, udp_proxy.py and both
+# NovaDivert helpers) does `import nova_dns_ai`, which does `import nova_exit_probe`. Frozen Nova.exe has them in its
+# PYZ, the helpers' separate interpreter does not: 1.46.1 shipped without them and every helper died at import with
+# ModuleNotFoundError. tests/test_installer_helper_imports.py walks the closure, so a new link cannot be forgotten.
 RESOURCE_ROOT_FILES = ("nova_routing_profiles.py", "nova_transport_plans.py", "nova_privacy.py", "nova_temp_log.py",
-                       "nova_vpn_slots.py")
+                       "nova_vpn_slots.py", "nova_dns_ai.py", "nova_exit_probe.py", "nova_unlisted_route.py",
+                       "nova_gpu.py", "nova_texture_thumbs.png")
 RESOURCE_SOURCE_DIR = "resources"
 ROOT_DOC_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md")
 # The proxy helpers (NovaWFP\proxy\tcp_proxy.py, udp_proxy.py) run as separate
@@ -225,6 +234,11 @@ def ensure_pyinstaller() -> None:
         import webview  # noqa: F401
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pywebview"])
+    try:
+        import h2.connection  # noqa: F401
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "h2>=4.4.1,<5"],
+                              creationflags=CREATE_NO_WINDOW)
 
 
 def locate_iscc() -> str | None:
@@ -457,6 +471,26 @@ def legacy_awg_leftovers(base_dir: Path) -> list[str]:
                              f" перенос на старте удаляет {LEGACY_AWG_DIRNAME}/opera_relay.key,"
                              f" если в {PROFILES_DIRNAME}/ ключ уже есть.")
     return problems
+
+
+def refresh_bundled_profiles(base_dir: Path) -> None:
+    """Освежить встроенные профили (точки WARP у семян, узлы Proton) перед проверкой источников.
+
+    Не роняет сборку: любая нехватка данных или ошибка — только [WARN], файлы остаются как были.
+    """
+    if os.environ.get("NOVA_SKIP_PROFILE_REFRESH") == "1":
+        print("[WARN] NOVA_SKIP_PROFILE_REFRESH=1: Пропуск освежения встроенных профилей")
+        return
+
+    def log(line: str) -> None:
+        print(f"[WARN] {line[6:]}" if line.startswith("WARN: ") else f"[BUILD] {line}")
+
+    try:
+        sys.path.insert(0, str(base_dir))
+        import refresh_bundled_profiles as profile_refresh
+        profile_refresh.refresh(base_dir, log=log)
+    except Exception as exc:  # noqa: BLE001 - освежение не должно ронять сборку
+        print(f"[WARN] Освежение встроенных профилей не удалось: {type(exc).__name__}: {exc}")
 
 
 def require_profile_sources(base_dir: Path) -> None:
@@ -863,6 +897,8 @@ def require_paths(base_dir: Path) -> None:
     # NovaInstaller.iss pulls these from the repo instead of the staging tree, so
     # a missing one surfaces as an opaque ISCC "No files found matching" error.
     required_paths.extend(base_dir / rel for rel in REPO_SOURCE_FILES)
+    # The staging loop skips a missing RESOURCE_ROOT_FILES entry silently; fail here instead.
+    required_paths.extend(base_dir / RESOURCE_SOURCE_DIR / name for name in RESOURCE_ROOT_FILES)
 
     missing = [str(path) for path in required_paths if not path.exists()]
     if missing:
@@ -877,12 +913,14 @@ def require_paths(base_dir: Path) -> None:
 
     # Cheap file checks first, so a missing key or Tor binary fails before minutes of builds.
     require_tor_binaries(base_dir)
+    refresh_bundled_profiles(base_dir)
     require_profile_sources(base_dir)
 
     ensure_tls_terminator(base_dir)
     ensure_nova_engine(base_dir)
     ensure_nova_go(base_dir)
     ensure_nova_xray(base_dir)
+    ensure_nova_proxy(base_dir)
 
 
 def tls_terminator_build_env(base_env=None) -> dict:
@@ -1390,6 +1428,24 @@ def ensure_nova_xray(base_dir: Path) -> None:
     print(f"[Go] nova-xray.exe обновлён: {target} (sha256 {digest})")
 
 
+def ensure_nova_proxy(base_dir: Path) -> None:
+    """Build the pinned general-purpose protocol core; fail rather than ship missing support."""
+    version = read_version(base_dir / "nova.pyw")
+    go = shutil.which("go")
+    if not go:
+        raise RuntimeError("Для сборки ядра профилей требуется Go")
+    source = base_dir / "nova-proxy"
+    target = base_dir / "bin" / "nova-proxy.exe"
+    with tempfile.TemporaryDirectory(prefix="nova-proxy-build-") as temporary:
+        built = Path(temporary) / target.name
+        build_nova_go(source, built, version, go, package=".", what="nova-proxy")
+        smoke_test_nova_go(built, version)
+        digest = sha256_file(built)
+        install_binary(built, target)
+    if sha256_file(target) != digest:
+        raise RuntimeError("nova-proxy.exe не совпадает с собранным ядром")
+
+
 def build_embedded_assets_module(base_dir: Path) -> Path:
     ensure_clean_dir(PYI_ASSET_DIR)
 
@@ -1540,6 +1596,7 @@ def build_pyinstaller_dist(base_dir: Path, release_dir: Path) -> Path:
         "--hidden-import=nova_vless",
         "--hidden-import=nova_subscriptions",
         "--hidden-import=nova_ping",
+        "--hidden-import=h2.connection",
         "--hidden-import=nova_captcha_window",
         "--hidden-import=webview",
         "--hidden-import=webview.platforms.edgechromium",
@@ -1703,7 +1760,7 @@ def build_installer(base_dir: Path) -> None:
     print(f"[BUILD] Inno Setup installer via {iscc}")
     run_checked([iscc, str(generated_iss)], base_dir)
 
-    installer_path = release_dir / INSTALLER_EXE
+    installer_path = release_dir / INSTALLER_EXE_VERSIONED.format(version=version)
     if not installer_path.exists():
         raise RuntimeError(f"Installer was not created: {installer_path}")
 

@@ -23,6 +23,11 @@ for _root in (REPO_ROOT / "resources", REPO_ROOT):
         sys.path.insert(0, str(_root))
 
 APP_ROOT = REPO_ROOT.parent if REPO_ROOT.name.lower() == "resources" else REPO_ROOT
+from nova_routing_profiles import is_dns_ai_endpoint, dns_ai_route_labels
+try:
+    import nova_unlisted_route as _unlisted  # noqa: E402  (D75: decision proxy for hosts on no list)
+except Exception:  # pragma: no cover - an old install without the module simply has no decision proxy
+    _unlisted = None
 
 # `temp/` надо считать опубликованным: его прикладывают к отчётам о проблеме.
 # Имя пользователя Windows внутри пути программы опознаёт человека, а для
@@ -214,6 +219,9 @@ GAMES_BULK_HTTP_PORTS = (80, 443)
 # Сколько миллисекунд соединение должно продержаться без единого байта в ответ,
 # чтобы считать маршрут мёртвым, а не просто оборванным клиентом.
 ROUTE_DEAD_MIN_MS = 2500
+# DNS-AI over DIRECT: the client sent and nothing came back for this long -> the direct path is swallowing it.
+DNS_AI_DIRECT_STALL_SECONDS = 3.0
+DNS_AI_STALL_MIN_UNANSWERED = 120
 TG_WS_CF_FIRST_MEDIA_DCS = {
     int(item)
     for item in str(os.environ.get("NOVA_TG_WS_CF_FIRST_MEDIA_DCS", "5") or "")
@@ -313,6 +321,19 @@ def _load_domain_list(name: str) -> set:
 # slot resolves it on its own side and the app reaches the real service from the slot's exit.
 DIAL_BY_SNI_FAMILIES = frozenset({"ai_apps"})
 TLS_HELLO_READ_TIMEOUT = 1.5
+# Discord «Авто»: TLS-порты, на которых первым говорит клиент. Для них ClientHello читается
+# заранее, чтобы прямой путь (winws) можно было проверить по первому байту ответа и при
+# молчании перейти на VPN, а не повиснуть на 19 секунд.
+DISCORD_VERIFY_PORTS = frozenset({443, 2053, 2083, 2087, 2096, 8443})
+# D75: loopback CONNECT listener for browser https to hosts on no list (the spare port of the 1369..1379 band).
+UNLISTED_PROXY_PORT = 1376
+UNLISTED_MAX_CONNECTIONS = 400
+UNLISTED_HEAD_TIMEOUT = 5.0
+
+
+def _looks_like_tls_server_handshake(data: bytes) -> bool:
+    """Первая запись ответа сервера — Handshake (0x16, версия 3.x), а не alert (0x15) и не мусор."""
+    return len(data) >= 3 and data[0] == 0x16 and data[1] == 0x03
 TLS_HELLO_MAX_BYTES = 16384 + 5
 
 
@@ -627,9 +648,19 @@ def parse_redirect_context(payload: bytes) -> Optional[NOVA_WFP_REDIRECT_CONTEXT
     return ctx
 
 
-async def _bridge_streams(reader1, writer1, reader2, writer2, initial_up: int = 0, initial_down: int = 0):
+async def _bridge_streams(reader1, writer1, reader2, writer2, initial_up: int = 0, initial_down: int = 0,
+                          stall_after: float = 0.0, stall_info: Optional[dict] = None):
+    """Relay both directions until one side closes.
+
+    `stall_after` > 0 also ends the bridge when the client has sent something that the upstream has not answered
+    with a single byte for that many seconds (`stall_info["stalled"]` is set): a TLS handshake that completes and a
+    path that then swallows the requests, which neither the connect-time attempt loop nor the byte counters can see
+    once the server flight has been relayed (G145). The caller marks the route bad, so the client's retry takes the next one."""
     counters = {"client_to_upstream": int(initial_up), "upstream_to_client": int(initial_down)}
     started = time.monotonic()
+    marks = {"client_to_upstream": started if initial_up else 0.0,
+             "upstream_to_client": started if initial_down else 0.0}
+    unanswered = {"bytes": 0 if initial_down else int(initial_up)}     # what the client sent since the upstream last said anything
 
     async def _pipe(src, dst, counter_key: str):
         try:
@@ -638,20 +669,42 @@ async def _bridge_streams(reader1, writer1, reader2, writer2, initial_up: int = 
                 if not data:
                     break
                 counters[counter_key] += len(data)
+                marks[counter_key] = time.monotonic()
+                if counter_key == "client_to_upstream":
+                    unanswered["bytes"] += len(data)
+                else:
+                    unanswered["bytes"] = 0
                 dst.write(data)
                 await dst.drain()
         finally:
             with contextlib.suppress(Exception):
                 dst.close()
 
+    async def _watch_stall():
+        while True:
+            await asyncio.sleep(0.5)
+            sent, answered = marks["client_to_upstream"], marks["upstream_to_client"]
+            # A bare TLS Finished (about 64 bytes) needs no answer: only real requests count.
+            if (sent > answered and unanswered["bytes"] >= DNS_AI_STALL_MIN_UNANSWERED
+                    and time.monotonic() - sent >= stall_after):
+                if stall_info is not None:
+                    stall_info["stalled"] = True
+                return
+
     tasks = [
         asyncio.create_task(_pipe(reader1, writer2, "client_to_upstream")),
         asyncio.create_task(_pipe(reader2, writer1, "upstream_to_client")),
     ]
+    if stall_after and stall_after > 0:
+        tasks.append(asyncio.create_task(_watch_stall()))
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    if stall_info is not None and stall_info.get("stalled"):
+        for stream in (writer1, writer2):
+            with contextlib.suppress(Exception):
+                stream.close()
     for task in pending:
         task.cancel()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
     for task in done:
         with contextlib.suppress(Exception):
@@ -696,6 +749,8 @@ class NovaWfpTcpProxy:
     def _app_family_from_app_id(app_id: str) -> str:
         lower = str(app_id or "").replace("/", "\\").lower()
         process_name = lower.rsplit("\\", 1)[-1]
+        if process_name.startswith("dns-ai") and process_name.endswith(".exe"):
+            return "dns_ai"
         if process_name in {"pathofexilesteam.exe", "pathofexile_x64steam.exe"}:
             return "games-steam-direct"
         if any(token in lower for token in ("telegram.exe", "ayugram.exe", "novagram.exe", "telegram desktop")):
@@ -972,6 +1027,25 @@ class NovaWfpTcpProxy:
                 return _vpn_slots.secondary_http_attempt(state, timeout=3.0, first_byte_timeout=2.4)
         return dict(mapping[label]) if label in mapping else None
 
+    def _ai_apps_auto_labels(self, target_host: str, target_port: int) -> List[str]:
+        """Route labels an AI app may use on «Авто»; empty means the connection is refused."""
+        state = _egress_state()
+        labels = [
+            {"primary": "warp-socks", "secondary": "opera-http"}[slot]
+            for slot in _vpn_slots.ai_apps_auto_slots_from_state(state)
+        ]
+        if not labels and _vpn_slots.ai_apps_direct_allowed(state):
+            labels = ["direct"]
+        if not labels:
+            now = time.monotonic()
+            if now - float(getattr(self, "_ai_block_logged_at", 0.0) or 0.0) >= 30.0:
+                self._ai_block_logged_at = now
+                self.log_func(
+                    f"[NovaWFP][Proxy] ai_apps: {target_host}:{target_port} закрыто — ни у main, ни у second нет "
+                    "выхода вне России/Беларуси, а DNS-AI не включён (без утечки напрямую)."
+                )
+        return labels
+
     @staticmethod
     def _primary_carries_eu_traffic() -> bool:
         """The primary tunnel is up and exits outside Russia, so EU-list traffic may take it."""
@@ -1045,6 +1119,20 @@ class NovaWfpTcpProxy:
         route_scope: str = "",
     ) -> List[dict]:
         app_family = str(app_family or "").strip().lower()
+        if app_family == "dns_ai" or is_dns_ai_endpoint(target_host, target_port):
+            # Live DoH latency owns this order; site preferences and old DIRECT caches do not.
+            labels = dns_ai_route_labels(self._warp_socks_available(),
+                                          self._attempt_by_label("opera-http") is not None)
+            healthy = [label for label in labels if not self._route_label_is_bad(
+                target_host, target_port, label, route_scope=route_scope)]
+            attempts = []
+            for label in healthy or labels:
+                attempt = self._attempt_by_label(label)
+                if attempt:
+                    attempt = dict(attempt)
+                    attempt["timeout"] = min(float(attempt.get("timeout") or 3), 2.0)
+                    attempts.append(attempt)
+            return attempts
         if app_family == "games-steam-direct":
             direct_attempt = self._attempt_by_label("direct")
             return [direct_attempt] if direct_attempt else []
@@ -1106,6 +1194,18 @@ class NovaWfpTcpProxy:
         elif app_family == "ai_apps":
             route_mode_key = "ai_apps"
         route_mode = _get_app_route_mode(route_mode_key) if route_mode_key else "auto"
+        # Discord «Авто» = сначала напрямую (winws десинхронизирует список discord.txt, включая
+        # discord-attachments-uploads-prd.storage.googleapis.com), затем основной VPN, затем доп.
+        # Раньше ip/discord, cloudflare и list/main переводили «Авто» в warp, и звонок шёл через VPN.
+        discord_auto = route_mode_key == "discord" and route_mode == "auto"
+        if discord_auto:
+            route_mode = "direct"
+        # ИИ-приложения на «Авто» (owner 2026-11-14): только main, затем second — и только если их выход
+        # не в России/Беларуси; напрямую — лишь когда DNS-AI уже ведёт DNS. Списки main/second и
+        # Cloudflare-адреса здесь ничего не решают: имя ИИ-сервиса не должно уйти домой «по пути».
+        ai_auto = route_mode_key == "ai_apps" and route_mode == "auto" and _vpn_slots is not None
+        if ai_auto:
+            route_mode = "direct"
         games_auto_warp = route_mode_key == "games" and route_mode == "auto"
         is_eu_route_target = False
         if route_mode == "auto":
@@ -1192,6 +1292,9 @@ class NovaWfpTcpProxy:
         if (is_telegram_target or is_telegram_app) and route_mode in ("warp", "opera"):
             attempts = [PINNED_EGRESS_BY_MODE[route_mode]]
 
+        if ai_auto:
+            attempts = self._ai_apps_auto_labels(target_host, target_port)
+
         cached_label = self._route_label_cache_get(target_host, target_port, route_scope=route_scope)
         if cached_label in attempts:
             attempts = [cached_label] + [item for item in attempts if item != cached_label]
@@ -1207,7 +1310,19 @@ class NovaWfpTcpProxy:
         for label in attempts:
             attempt = self._attempt_by_label(label)
             if attempt:
-                if is_discord_target:
+                if discord_auto:
+                    # Прямой путь проверяется по первому байту (см. DISCORD_VERIFY_PORTS), поэтому
+                    # каждому шагу нужно времени больше, чем в старой цепочке «warp за 0.75 с».
+                    if label == "direct":
+                        attempt["timeout"] = min(float(attempt.get("timeout") or 8.0), 2.0)
+                        attempt["first_byte_timeout"] = min(float(attempt.get("first_byte_timeout") or 8.0), 2.5)
+                    elif label == "warp-socks":
+                        attempt["timeout"] = max(float(attempt.get("timeout") or 2.5), 2.5)
+                        attempt["first_byte_timeout"] = max(float(attempt.get("first_byte_timeout") or 1.4), 3.0)
+                    elif label == "opera-http":
+                        attempt["timeout"] = max(float(attempt.get("timeout") or 3.0), 3.0)
+                        attempt["first_byte_timeout"] = max(float(attempt.get("first_byte_timeout") or 2.4), 3.5)
+                elif is_discord_target:
                     if label == "warp-socks":
                         attempt["timeout"] = min(float(attempt.get("timeout") or 2.5), 0.75)
                         attempt["first_byte_timeout"] = min(float(attempt.get("first_byte_timeout") or 1.4), 0.9)
@@ -1437,6 +1552,7 @@ class NovaWfpTcpProxy:
         route_scope: str = "",
         bad_route_all_ports: bool = True,
         telegram_media: bool = False,
+        expect_tls_handshake: bool = False,
     ):
         last_error = None
         for attempt in route_attempts:
@@ -1466,6 +1582,10 @@ class NovaWfpTcpProxy:
                     raise TimeoutError(f"no first byte in {first_timeout:.1f}s") from exc
                 if not first_down:
                     raise OSError("upstream closed before first byte")
+                if expect_tls_handshake and not _looks_like_tls_server_handshake(first_down):
+                    # Ответ на ClientHello — не ServerHello, а TLS-alert (например 15 03 03 00 02 02 28, 7 байт):
+                    # путь «открылся», но соединение мертво. Без этой проверки такой путь считался рабочим.
+                    raise OSError(f"first reply is not a TLS handshake: {len(first_down)} bytes {first_down[:7].hex()}")
                 verify_ms = int((time.monotonic() - started) * 1000)
                 self.log_func(
                     f"[NovaWFP][Proxy] verified target={target_host}:{target_port} route={route_label} "
@@ -2137,6 +2257,14 @@ class NovaWfpTcpProxy:
                 if sni:
                     dial_host = sni
                     target_note = f"{target_note} sni={sni}"
+            discord_verify = (
+                not initial_data
+                and str(app_family or "").strip().lower() == "discord"
+                and int(target_port) in DISCORD_VERIFY_PORTS
+                and _get_app_route_mode("discord") == "auto"
+            )
+            if discord_verify:
+                initial_data = await self._read_tls_client_hello(reader)
             route_attempts = self._build_attempts_for_target(
                 target_host,
                 int(target_port),
@@ -2145,7 +2273,17 @@ class NovaWfpTcpProxy:
                 app_family=app_family,
                 route_scope=route_scope,
             )
-            if initial_data and telegram_media_tcp:
+            if initial_data and discord_verify:
+                upstream_reader, upstream_writer, route_label, route_open_ms, first_down = await self._open_verified_upstream_with_attempts(
+                    target_host,
+                    int(target_port),
+                    route_attempts,
+                    initial_data,
+                    route_scope=route_scope,
+                    bad_route_all_ports=False,
+                    expect_tls_handshake=True,
+                )
+            elif initial_data and telegram_media_tcp:
                 upstream_reader, upstream_writer, route_label, route_open_ms, first_down = await self._open_verified_upstream_with_attempts(
                     target_host,
                     int(target_port),
@@ -2198,6 +2336,9 @@ class NovaWfpTcpProxy:
                 writer.write(first_down)
                 await writer.drain()
 
+            dns_ai_direct = str(route_label) == "direct" and (
+                app_family == "dns_ai" or is_dns_ai_endpoint(target_host, int(target_port)))
+            stall_info = {}
             sent_bytes, received_bytes, duration_ms = await _bridge_streams(
                 reader,
                 writer,
@@ -2205,7 +2346,18 @@ class NovaWfpTcpProxy:
                 upstream_writer,
                 initial_up=len(initial_data),
                 initial_down=len(first_down),
+                stall_after=DNS_AI_DIRECT_STALL_SECONDS if dns_ai_direct else 0.0,
+                stall_info=stall_info,
             )
+            if stall_info.get("stalled"):
+                # DNS-AI over the direct path: the handshake went through, the requests were swallowed. The
+                # next connection of the client (a browser's DoH retries at once) takes a connected VPN (D48).
+                self._bad_route_cache_put(target_host, int(target_port), "direct", route_scope=route_scope,
+                                          all_ports=True)
+                self.log_func(
+                    f"[NovaWFP][Proxy] route-stalled target={target_host}:{target_port} route=direct "
+                    f"family=dns_ai up={sent_bytes} down={received_bytes}; direct deprioritized for the host"
+                )
             self.log_func(
                 f"[NovaWFP][Proxy] closed={peer_label} target={target_host}:{target_port}{target_note} route={route_label} "
                 f"duration_ms={duration_ms} up={sent_bytes} down={received_bytes}"
@@ -2301,19 +2453,39 @@ class NovaWfpTcpProxy:
 
     async def run(self):
         self.server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        ipv6_server = None
+        if self.host == "0.0.0.0" and socket.has_ipv6:
+            try:
+                ipv6_server = await asyncio.start_server(self._handle_client, "::", self.port, family=socket.AF_INET6)
+            except OSError as error:
+                self.log_func(f"[DNS-AI] IPv6-прокси недоступен: {error}")
         self.log_func(f"[NovaWFP][Proxy] listening on {self.host}:{self.port}")
         self._schedule_startup_prewarm()
-        async with self.server:
+        unlisted_server = None
+        if _unlisted is not None and _unlisted.unlisted_proxy_enabled():
+            try:
+                self._unlisted = UnlistedConnectProxy(self)
+                unlisted_server = await asyncio.start_server(self._unlisted.handle, "127.0.0.1", UNLISTED_PROXY_PORT)
+                self.log_func(f"[NovaWFP][Unlisted] decision proxy listening on 127.0.0.1:{UNLISTED_PROXY_PORT}")
+            except OSError as error:
+                unlisted_server = None
+                self.log_func(f"[NovaWFP][Unlisted] port {UNLISTED_PROXY_PORT} unavailable: {error}")
+        async with contextlib.AsyncExitStack() as servers:
+            await servers.enter_async_context(self.server)
+            if unlisted_server is not None:
+                await servers.enter_async_context(unlisted_server)
+            if ipv6_server is not None:
+                await servers.enter_async_context(ipv6_server)
             serve_task = asyncio.create_task(self.server.serve_forever())
             stop_task = asyncio.create_task(self.stop_event.wait())
             keepalive_task = asyncio.create_task(self._warp_keepalive_loop())
             done, pending = await asyncio.wait({serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
             keepalive_task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError):
                 await keepalive_task
             for task in pending:
                 task.cancel()
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(asyncio.CancelledError):
                     await task
             if stop_task in done:
                 self.server.close()
@@ -2321,6 +2493,143 @@ class NovaWfpTcpProxy:
             if serve_task in done:
                 with contextlib.suppress(Exception):
                     await serve_task
+class UnlistedConnectProxy:
+    """CONNECT front end of the hedged direct -> main -> second race (resources/nova_unlisted_route.py, D75)."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.log = owner.log_func
+        self.syn_dead = _unlisted.SynDeadCache()
+        self.health = _unlisted.DirectHealth()
+        self.memory = _unlisted.HostMemory()
+        self.observed = _unlisted.ObservedStore(str(_data_path("temp", "unlisted-observed.json")))
+        self.timings = _unlisted.Timings()
+        self._active = 0
+        self._stats = {"direct": 0, "vpn": 0, "failed": 0}
+        self._stats_logged = time.monotonic()
+
+    def _vpn_labels(self):
+        """main then second, only slots whose measured exit is outside RU/BY (D43/D68); never `direct`."""
+        if _vpn_slots is None:
+            return []
+        try:
+            state = _egress_state()
+            return [{"primary": "warp-socks", "secondary": "opera-http"}[slot]
+                    for slot in _vpn_slots.ai_apps_auto_slots_from_state(state)]
+        except Exception as exc:
+            self.log(f"[NovaWFP][Unlisted] labels: {exc}")
+            return []
+
+    async def _direct_dial(self, host, port, phase):
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3.0)
+        except Exception as exc:
+            raise _unlisted.PathError("dns", str(exc)[:40])
+        infos = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+        if not infos:
+            raise _unlisted.PathError("dns", "no address")
+        ip = infos[0][4][0]
+        phase.ip = ip
+        if self.syn_dead.dead(ip):
+            phase.hedge_now = True
+        try:
+            reader, writer = await asyncio.open_connection(ip, port)
+        except OSError as exc:
+            self.syn_dead.note(ip)
+            raise _unlisted.PathError("tcp", str(exc)[:40])
+        self.health.ok()
+        self.syn_dead.alive(ip)
+        return reader, writer
+
+    async def _vpn_dial(self, label, host, port):
+        attempt = NovaWfpTcpProxy._attempt_by_label(label)
+        if not attempt:
+            raise OSError(f"no attempt for {label}")
+        reader, writer, _route = await open_stream(host, int(port), timeout=self.timings.vpn_dial_cap, attempts=[attempt])
+        return reader, writer
+
+    async def handle(self, reader, writer):
+        if self._active >= UNLISTED_MAX_CONNECTIONS:
+            with contextlib.suppress(Exception):
+                writer.write(b"HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            writer.close()
+            return
+        self._active += 1
+        up_writer = None
+        try:
+            try:
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=UNLISTED_HEAD_TIMEOUT)
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, OSError):
+                return
+            target = _unlisted.parse_connect(head)
+            if target is None:
+                writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            host, port = target
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            hello = await self.owner._read_tls_client_hello(reader)
+            labels = self._vpn_labels()
+            if _unlisted._is_ip_literal(host) or host.endswith((".ru", ".su", ".local", ".lan")):
+                labels = []  # not what this proxy is for: direct only, as before the proxy existed
+            prefer_vpn = bool(labels) and self.memory.get(host) == "vpn"
+            result = None
+            try:
+                result = await _unlisted.race(
+                    host, port, hello, direct_dial=self._direct_dial, vpn_labels=labels, vpn_dial=self._vpn_dial,
+                    timings=self.timings, prefer_vpn=prefer_vpn)
+            except _unlisted.RaceFailed as failure:
+                if prefer_vpn:
+                    self.memory.forget(host)
+                    with contextlib.suppress(_unlisted.RaceFailed):
+                        result = await _unlisted.race(
+                            host, port, hello, direct_dial=self._direct_dial, vpn_labels=labels,
+                            vpn_dial=self._vpn_dial, timings=self.timings, prefer_vpn=False)
+                if result is None:
+                    self._stats["failed"] += 1
+                    self.log(f"[NovaWFP][Unlisted] failed {host}:{port} direct={failure.direct_why} vpn={failure.vpn_why}")
+                    return
+            up_writer = result.writer
+            self._note(host, port, result, bool(labels))
+            writer.write(result.first)
+            await writer.drain()
+            await _bridge_streams(reader, writer, result.reader, result.writer,
+                                  initial_up=len(hello), initial_down=len(result.first))
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            self.log(f"[NovaWFP][Unlisted] handler: {type(exc).__name__}: {exc}")
+        finally:
+            self._active -= 1
+            for stream in (writer, up_writer):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+
+    def _note(self, host, port, result, had_vpn):
+        self._stats[result.route] += 1
+        obs = _unlisted.observation_for(result, self.health.fresh()) if (had_vpn or result.route == "direct") else None
+        if obs is not None:
+            route, why = obs
+            self.memory.note(host, route)
+            self.observed.add(host, route, why)
+            if not self.observed.flush():
+                # throttled: flush once the window is over, or a lone observation would wait for the next visit
+                asyncio.get_running_loop().call_later(_unlisted.OBSERVED_FLUSH_GAP_SEC + 0.2, self.observed.flush)
+        if result.route == "vpn" or result.ms >= 700:
+            self.log(
+                f"[NovaWFP][Unlisted] {host}:{port} route={result.route}"
+                f"{'/' + result.label if result.route == 'vpn' else ''} ms={result.ms} "
+                f"direct_why={result.direct_why or '-'} ip={result.direct_ip or '-'}")
+        now = time.monotonic()
+        if now - self._stats_logged >= 300.0:
+            self._stats_logged = now
+            self.log(f"[NovaWFP][Unlisted] stats {self._stats}")
+
+
 def _default_log_file() -> Path:
     return _data_path("temp", "NovaWfpTcpProxy.log")
 

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nova-core",
+    "crates/nova-render",
     "crates/nova-learn",
     "crates/nova-cloudflare",
     "crates/nova-health",
@@ -10,11 +11,13 @@ members = [
     "crates/nova-tgrelay",
     "crates/nova-tgrelay-net",
     "crates/nova-zapret",
+    "crates/nova-gpu",
     "crates/nova-cli",
+    "crates/nova-general",
 ]
 
 [workspace.package]
-version = "1.44.2"
+version = "1.46.4"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Brent"]
@@ -23,6 +26,7 @@ repository = "https://github.com/confeden/Nova"
 
 [workspace.dependencies]
 nova-core = { path = "crates/nova-core" }
+nova-render = { path = "crates/nova-render" }
 nova-config = { path = "crates/nova-config" }
 nova-zapret = { path = "crates/nova-zapret" }
 nova-probe = { path = "crates/nova-probe" }
@@ -33,6 +37,8 @@ nova-routing = { path = "crates/nova-routing" }
 nova-tls = { path = "crates/nova-tls" }
 nova-tgrelay = { path = "crates/nova-tgrelay" }
 nova-tgrelay-net = { path = "crates/nova-tgrelay-net" }
+nova-gpu = { path = "crates/nova-gpu" }
+nova-general = { path = "crates/nova-general" }
 tokio = "1"
 
 serde = { version = "1", features = ["derive"] }
