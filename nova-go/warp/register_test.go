@@ -159,7 +159,7 @@ func TestPinnedAddressesAndBootstrapDNS(t *testing.T) {
 	if len(registrationPinnedIPs) != 2 || registrationPinnedIPs[0] != wantIPs[0] || registrationPinnedIPs[1] != wantIPs[1] {
 		t.Fatalf("pinned = %v", registrationPinnedIPs)
 	}
-	wantDNS := "111.88.96.50:53,111.88.96.51:53,1.1.1.1:53,1.0.0.1:53,8.8.8.8:53,8.8.4.4:53"
+	wantDNS := "1.1.1.1:53,1.0.0.1:53,8.8.8.8:53,8.8.4.4:53"
 	if got := strings.Join(registrationDNS, ","); got != wantDNS {
 		t.Fatalf("dns = %s", got)
 	}

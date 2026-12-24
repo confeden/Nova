@@ -28,18 +28,15 @@ import json
 import os
 import random
 import socket
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import nova_proton
 from nova_proton import (
-    PORTS,
     ProtonApiError,
     ProtonClient,
     RELAY_OUTDATED_MESSAGE,
@@ -113,37 +110,6 @@ def closed_port():
     port = sock.getsockname()[1]
     sock.close()
     return port
-
-
-class I1Guard:
-    """Реальный nova_quic_initial, если он импортируется; иначе заглушка в sys.modules на время теста."""
-
-    STUB_I1 = "<b 0xc000000001" + "ab" * 40 + ">"
-
-    def __init__(self, testcase):
-        try:
-            import nova_quic_initial  # noqa: F401
-            self.real = True
-        except Exception:
-            self.real = False
-            stub = types.ModuleType("nova_quic_initial")
-            stub.WHITE_SNI = ("example.com",)
-            stub.pick_sni = lambda index, rng=None: "example.com"
-            stub.build_i1 = lambda sni, rng=os.urandom: I1Guard.STUB_I1
-            patcher = mock.patch.dict(sys.modules, {"nova_quic_initial": stub})
-            patcher.start()
-            testcase.addCleanup(patcher.stop)
-
-    def check(self, testcase, i1_value):
-        testcase.assertTrue(i1_value.startswith("<b 0x"), i1_value[:20])
-        if not self.real:
-            testcase.assertEqual(i1_value, self.STUB_I1)
-            return
-        import nova_quic_initial
-        packet = nova_quic_initial.i1_bytes(i1_value)
-        testcase.assertEqual(len(packet), 1250)
-        decoded = nova_quic_initial.decode_initial(packet)
-        testcase.assertIn(decoded["sni"], nova_quic_initial.WHITE_SNI)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -472,20 +438,16 @@ class OrderingTests(unittest.TestCase):
         same_file = dict(node("nl-free#1", "NL", 11))
         self.assertEqual([n["name"] for n in order_nodes([a, same_pair, same_file])], ["NL-FREE#1"])
 
-    def test_ports_rotate_by_index(self):
+    def test_profiles_use_the_site_default_port(self):
         nodes = [node(f"NL-FREE#{i}", "NL", i) for i in range(1, 21)]
         plan = plan_profiles(nodes, count=20)
         self.assertEqual(len(plan), 20)
-        self.assertEqual([item["port"] for item in plan], [PORTS[i % len(PORTS)] for i in range(20)])
-        # Ordered by the pass rate measured through wireproxy-awg on 2026-09-13.
-        self.assertEqual(PORTS, (443, 1194, 88, 5060, 1224, 80, 4569, 51820, 4500))
-        self.assertEqual(plan[9]["port"], 443)
+        self.assertEqual({item["port"] for item in plan}, {51820})
 
-    def test_taken_names_are_skipped_and_ports_stay_dense(self):
+    def test_taken_names_are_skipped(self):
         nodes = [node(f"NL-FREE#{i}", "NL", i) for i in range(1, 6)]
         plan = plan_profiles(nodes, count=3, taken={"nl-free-1.conf"})
         self.assertEqual([item["filename"] for item in plan], ["NL-FREE-2.conf", "NL-FREE-3.conf", "NL-FREE-4.conf"])
-        self.assertEqual([item["port"] for item in plan], list(PORTS[:3]))
 
     def test_count_caps_the_plan(self):
         nodes = [node(f"US-FREE#{i}", "US", i) for i in range(1, 11)]
@@ -552,10 +514,102 @@ class ConfTextTests(unittest.TestCase):
             "[Peer]\n"
             "# NL-FREE#128 (Amsterdam)\n"
             "PublicKey = ocCFVEDN+6fTFKg96mQ6fW+oBTTZ9gW6xEk8gxTiR1E=\n"
-            "AllowedIPs = 0.0.0.0/0\n"
             "Endpoint = 185.107.56.235:4500\n"
-            "PersistentKeepalive = 25\n"
+            "AllowedIPs = 0.0.0.0/0\n"
         ))
+
+    def test_pinned_selection_drives_both_runtime_and_probe(self):
+        import nova_profiles
+        import nova_vpn_slots
+
+        group = nova_profiles.GROUP_PROTON
+        profile_id = f"{group}/NL-FREE-20"
+        original = build_proton_conf(
+            GOLDEN_WG_PRIVATE,
+            {"entry_ip": "203.0.113.20", "peer_public_key": fake_key("peer")},
+            88,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "profiles", group)
+            os.makedirs(folder)
+            for name in ("NL-FREE-20", "US-FREE-1"):
+                with open(os.path.join(folder, name + ".conf"), "w", encoding="utf-8") as stream:
+                    stream.write(original)
+            records = nova_profiles.list_profiles(tmp)
+            picked = nova_vpn_slots.selection_for_primary("proton", profile=profile_id, port=500)
+            selected, = nova_profiles.build_attempt_plan(records, picked)
+            profile = selected["profile"]
+            self.assertEqual(profile["id"], profile_id)
+            self.assertEqual(nova_profiles.handshake_probe_target(profile)["port"], 500)
+            parsed = nova_profiles.parse_awg_conf(original)
+            self.assertEqual(nova_profiles.proton_awg_runtime_profile(profile, parsed)["peer"]["endpoint"],
+                             "203.0.113.20:500")
+            self.assertIs(nova_profiles.proton_awg_runtime_profile(dict(profile, group="Custom"), parsed), parsed)
+            self.assertEqual(nova_profiles.build_attempt_plan([r for r in records if r["id"] != profile_id], picked), [])
+
+            block = {"group": group, "country": "nl", "port": "1224"}
+            choice = nova_vpn_slots.secondary_choice({"secondary_profile": block})
+            reserve = nova_vpn_slots.secondary_profile_choice(choice)
+            self.assertEqual(reserve, {"group": group, "profile": "", "country": "NL", "port": 1224})
+            group_plan = nova_profiles.build_attempt_plan(records, dict(reserve, mode="group"))
+            self.assertEqual([a["profile"]["id"] for a in group_plan], [profile_id])
+            self.assertEqual(nova_profiles.handshake_probe_target(group_plan[0]["profile"])["port"], 1224)
+
+    def test_proton_ports_start_with_51820_and_runtime_strips_ipv6_non_generated(self):
+        import nova_profiles
+        import nova_proton
+        import nova_vpn_slots
+
+        self.assertEqual(nova_proton.PORTS[0], 51820)
+        self.assertEqual(
+            nova_profiles.strip_ipv6_csv("10.2.0.2/32, 2a07:b944::2:2/128"),
+            "10.2.0.2/32",
+        )
+        self.assertEqual(nova_profiles.strip_ipv6_csv("0.0.0.0/0, ::/0"), "0.0.0.0/0")
+        self.assertEqual(nova_profiles.strip_ipv6_csv("2a07:b944::2:2/128"), "2a07:b944::2:2/128")
+
+        raw_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {GOLDEN_WG_PRIVATE}\n"
+            "Address = 10.2.0.2/32, 2a07:b944::2:2/128\n"
+            "DNS = 10.2.0.1, 2a07:b944::2:1\n"
+            "MTU = 1420\n"
+            "\n"
+            "[Peer]\n"
+            f"PublicKey = {fake_key('peer')}\n"
+            "Endpoint = 203.0.113.9:51820\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+        )
+        parsed = nova_profiles.parse_awg_conf(raw_conf)
+        record = {
+            "id": f"{nova_profiles.GROUP_PROTON}/NL-966",
+            "group": nova_profiles.GROUP_PROTON,
+            "name": "NL-966",
+            "origin": nova_profiles.ORIGIN_IMPORTED,
+            "proton_port": 443,
+        }
+        rewritten = nova_profiles.proton_awg_runtime_profile(record, parsed)
+        self.assertEqual(rewritten["interface"]["address"], "10.2.0.2/32")
+        self.assertEqual(rewritten["interface"]["dns"], "10.2.0.1")
+        self.assertEqual(rewritten["peer"]["allowedips"], "0.0.0.0/0")
+        self.assertEqual(rewritten["peer"]["endpoint"], "203.0.113.9:443")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "profiles", nova_profiles.GROUP_PROTON)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "NL-966.conf"), "w", encoding="utf-8") as stream:
+                stream.write(raw_conf)
+            records = nova_profiles.list_profiles(tmp)
+            auto_sel = nova_vpn_slots.selection_for_primary("proton")
+            auto_plan = nova_profiles.build_attempt_plan(records, auto_sel)
+            self.assertEqual(len(auto_plan), 1)
+            self.assertEqual(auto_plan[0]["profile"]["proton_port"], 51820)
+            self.assertTrue(auto_plan[0]["profile"]["proton_port_auto"])
+
+            pin_sel = nova_vpn_slots.selection_for_primary("proton", port=443)
+            pin_plan = nova_profiles.build_attempt_plan(records, pin_sel)
+            self.assertEqual(pin_plan[0]["profile"]["proton_port"], 443)
+            self.assertFalse(pin_plan[0]["profile"]["proton_port_auto"])
 
     def test_blank_or_garbage_i1_is_omitted(self):
         base = {"name": "US-FREE#1", "city": "", "entry_ip": "2001:db8::1", "peer_public_key": fake_key("u")}
@@ -708,7 +762,6 @@ class IssueProfilesTests(unittest.TestCase):
         published = mock.patch("nova_proton.fetch_published_nodes", return_value=[])
         self.feed = published.start()
         self.addCleanup(published.stop)
-        self.i1 = I1Guard(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = self.tmp.name
@@ -823,9 +876,12 @@ class IssueProfilesTests(unittest.TestCase):
         for name in generated:
             text = self.read_conf(name)
             self.assertEqual(self.conf_value(text, "PrivateKey"), keys["wg_private"])
-            self.i1.check(self, self.conf_value(text, "I1"))
+            self.assertEqual([self.conf_value(text, field) for field in ("Jc", "Jmin", "Jmax")], ["3", "1", "3"])
+            i1 = self.conf_value(text, "I1")
+            self.assertEqual(hashlib.sha256(i1.encode()).hexdigest(),
+                             "2d4bd7a5a5b2e307f56b9178feb2c1d507c430192cb15ecab216d03b058e6683")
             ports.append(int(self.conf_value(text, "Endpoint").rsplit(":", 1)[1]))
-        self.assertEqual(sorted(ports), sorted(PORTS[i % len(PORTS)] for i in range(10)))
+        self.assertEqual(ports, [51820] * 10)
         self.assertEqual(summary["countries"], {"NL": 4, "US": 3, "CA": 3})
 
         joined = "\n".join(self.logs)
@@ -1011,7 +1067,7 @@ class IssueProfilesTests(unittest.TestCase):
         self.assertEqual(summary["removed"], 2)
         ports = [int(self.conf_value(self.read_conf(n), "Endpoint").rsplit(":", 1)[1])
                  for n in account["generated_files"]]
-        self.assertEqual(sorted(ports), sorted(PORTS[i % len(PORTS)] for i in range(10)))
+        self.assertEqual(ports, [51820] * 10)
 
     def test_generated_name_rule_agrees_with_nova_profiles(self):
         try:

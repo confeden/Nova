@@ -31,6 +31,17 @@ APP_EXE = "Nova.exe"
 # 1.46+ reads NovaSetup-<version>.exe.
 INSTALLER_EXE_VERSIONED = "NovaSetup-{version}.exe"
 ISS_TEMPLATE = "NovaInstaller.iss"
+SIGN_CERT_SUBJECT = "CN=Brent, O=Nova"
+SIGN_TIMESTAMP_URLS = ("http://timestamp.digicert.com", "http://timestamp.sectigo.com")
+SIGN_OWN_BINARIES = (
+    "Nova.exe",
+    "resources/bin/nova-engine.exe",
+    "resources/bin/nova_native.dll",
+    "resources/bin/nova-tls-terminator.exe",
+    "resources/bin/nova-go.exe",
+    "resources/bin/nova-xray.exe",
+    "resources/bin/nova-proxy.exe",
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -131,9 +142,9 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # NovaDivert helpers) does `import nova_dns_ai`, which does `import nova_exit_probe`. Frozen Nova.exe has them in its
 # PYZ, the helpers' separate interpreter does not: 1.46.1 shipped without them and every helper died at import with
 # ModuleNotFoundError. tests/test_installer_helper_imports.py walks the closure, so a new link cannot be forgotten.
-RESOURCE_ROOT_FILES = ("nova_routing_profiles.py", "nova_transport_plans.py", "nova_privacy.py", "nova_temp_log.py",
-                       "nova_vpn_slots.py", "nova_dns_ai.py", "nova_exit_probe.py", "nova_unlisted_route.py",
-                       "nova_gpu.py", "nova_texture_thumbs.png")
+RESOURCE_ROOT_FILES = ("nova_native.py", "nova_routing_profiles.py", "nova_transport_plans.py", "nova_privacy.py",
+                       "nova_temp_log.py", "nova_vpn_slots.py", "nova_dns_ai.py", "nova_exit_probe.py",
+                       "nova_unlisted_route.py", "nova_gpu.py", "nova_texture_thumbs.png")
 RESOURCE_SOURCE_DIR = "resources"
 ROOT_DOC_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md")
 # The proxy helpers (NovaWFP\proxy\tcp_proxy.py, udp_proxy.py) run as separate
@@ -1084,28 +1095,32 @@ def ensure_nova_engine(base_dir: Path) -> None:
         print("[Engine] cargo не найден в PATH — nova-engine.exe в сборку не попадёт.")
         return
 
-    print("[Engine] Сборка nova-engine.exe (cargo build --release -p nova-cli)...")
+    print("[Engine] Сборка nova-engine.exe и nova_native.dll (cargo build --release)...")
     result = subprocess.run(
-        [cargo, "build", "--release", "-p", "nova-cli"],
+        [cargo, "build", "--release", "-p", "nova-cli", "-p", "nova-ffi"],
         cwd=str(nova_rs_dir),
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         raise RuntimeError(
-            "Сборка nova-engine (nova-cli) провалилась:\n"
+            "Сборка nova-engine / nova-ffi провалилась:\n"
             f"{result.stdout}\n{result.stderr}\n"
             "  Собрать без него: NOVA_SKIP_NOVA_ENGINE=1"
         )
 
     built = nova_rs_dir / "target" / "release" / "nova-engine.exe"
+    built_dll = nova_rs_dir / "target" / "release" / "nova_native.dll"
     if not built.exists():
         raise RuntimeError(f"cargo build завершился успешно, но {built} не появился.")
+    if not built_dll.exists():
+        raise RuntimeError(f"cargo build завершился успешно, но {built_dll} не появился.")
 
     bin_dir = base_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built, bin_dir / "nova-engine.exe")
-    print(f"[Engine] nova-engine.exe обновлён: {bin_dir / 'nova-engine.exe'}")
+    install_binary(built, bin_dir / "nova-engine.exe")
+    install_binary(built_dll, bin_dir / "nova_native.dll")
+    print(f"[Engine] nova-engine.exe и nova_native.dll обновлены: {bin_dir}")
 
 
 def nova_go_build_env(base_env=None) -> dict:
@@ -1593,6 +1608,8 @@ def build_pyinstaller_dist(base_dir: Path, release_dir: Path) -> Path:
         "--hidden-import=embedded_assets",
         # Imported through a try/except in nova_profiles (a build that lost the module must degrade,
         # not crash), which is exactly the shape PyInstaller can miss. Named here so it cannot.
+        "--hidden-import=nova_native",
+        "--hidden-import=nova_vpn_selector_ui",
         "--hidden-import=nova_vless",
         "--hidden-import=nova_subscriptions",
         "--hidden-import=nova_ping",
@@ -1725,6 +1742,141 @@ def sync_lists_to_updates_repo(base_dir: Path, version: str) -> None:
         )
 
 
+def locate_signtool() -> str | None:
+    on_path = shutil.which("signtool")
+    if on_path:
+        return on_path
+    kits_bin = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "bin"
+    if not kits_bin.is_dir():
+        return None
+    versioned: list[tuple[tuple[int, ...], Path]] = []
+    for entry in kits_bin.iterdir():
+        if not entry.is_dir():
+            continue
+        candidate = entry / "x64" / "signtool.exe"
+        if not candidate.is_file():
+            continue
+        parts = entry.name.split(".")
+        if all(p.isdigit() for p in parts):
+            versioned.append((tuple(int(p) for p in parts), candidate))
+    if not versioned:
+        return None
+    versioned.sort(key=lambda item: item[0], reverse=True)
+    return str(versioned[0][1])
+
+
+def find_signing_cert_thumbprint(subject: str = SIGN_CERT_SUBJECT) -> str | None:
+    escaped = subject.replace("'", "''")
+    script = (
+        "$cert = Get-ChildItem Cert:\\CurrentUser\\My | "
+        f"Where-Object {{ $_.Subject -eq '{escaped}' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) }} | "
+        "Sort-Object NotAfter -Descending | Select-Object -First 1; "
+        "if ($cert) { Write-Output $cert.Thumbprint }"
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if res.returncode != 0:
+        return None
+    thumb = res.stdout.strip().splitlines()
+    return thumb[0].strip() if thumb and thumb[0].strip() else None
+
+
+def verify_authenticode_signature(path: Path, expected_thumbprint: str) -> None:
+    escaped_path = str(path.resolve()).replace("'", "''")
+    escaped_thumb = expected_thumbprint.strip().upper().replace("'", "''")
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1\"; "
+        f"$sig = Get-AuthenticodeSignature -LiteralPath '{escaped_path}'; "
+        f"if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint.ToUpper() -ne '{escaped_thumb}') {{ "
+        "throw \"Unexpected or missing signing certificate: $($sig.SignerCertificate.Thumbprint)\" }; "
+        "if (-not $sig.TimeStamperCertificate) { throw 'Missing RFC3161 timestamp' }; "
+        "$rootErr = New-Object System.ComponentModel.Win32Exception(-2146762487); "
+        "$selfSignedRoot = ($sig.Status -eq 'NotTrusted' -or $sig.Status -eq 'UnknownError') -and "
+        "($sig.StatusMessage.Trim().TrimEnd('.') -eq $rootErr.Message.Trim().TrimEnd('.')) -and "
+        "($sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer); "
+        "if ($sig.Status -ne 'Valid' -and -not $selfSignedRoot) { "
+        "throw \"Invalid Authenticode signature ($($sig.Status)): $($sig.StatusMessage)\" }; "
+        "$chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain; "
+        "try { if (-not $chain.Build($sig.TimeStamperCertificate)) { "
+        "throw \"Untrusted timestamp authority: $($chain.ChainStatus.StatusInformation -join '; ')\" } } "
+        "finally { $chain.Dispose() }; "
+        "Write-Output \"VERIFIED:$($sig.Status):$($sig.SignerCertificate.Thumbprint)\""
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"Проверка подписи {path} не прошла: {detail}")
+    print(f"[SIGN] Подпись проверена: {path.name} ({res.stdout.strip()})")
+
+
+def sign_file(path: Path, signtool: str, thumbprint: str) -> None:
+    last_err = ""
+    for tsa in SIGN_TIMESTAMP_URLS:
+        res = subprocess.run(
+            [
+                signtool,
+                "sign",
+                "/sha1",
+                thumbprint,
+                "/fd",
+                "sha256",
+                "/tr",
+                tsa,
+                "/td",
+                "sha256",
+                "/d",
+                APP_NAME,
+                "/du",
+                "https://github.com/confeden/Nova",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            verify_authenticode_signature(path, thumbprint)
+            return
+        last_err = (res.stderr or res.stdout).strip()
+        print(f"[SIGN] Сервер времени {tsa} не ответил для {path.name}: {last_err}")
+    raise RuntimeError(
+        f"Не удалось подписать {path} с меткой времени ни через один сервер "
+        f"({', '.join(SIGN_TIMESTAMP_URLS)}): {last_err}"
+    )
+
+
+def sign_release_artifacts(targets: list[Path]) -> str | None:
+    if os.environ.get("NOVA_SKIP_SIGN", "") == "1":
+        print("[WARN] NOVA_SKIP_SIGN=1 — пропуск цифровой подписи.")
+        return None
+    require_sign = os.environ.get("NOVA_REQUIRE_SIGN", "") == "1"
+    thumbprint = find_signing_cert_thumbprint()
+    if not thumbprint:
+        msg = f"Сертификат подписи '{SIGN_CERT_SUBJECT}' не найден в Cert:\\CurrentUser\\My."
+        if require_sign:
+            raise RuntimeError(msg)
+        print(f"[WARN] {msg} Сборка остаётся без подписи.")
+        return None
+    signtool = locate_signtool()
+    if not signtool:
+        raise RuntimeError(f"Найден сертификат {thumbprint}, но signtool.exe не найден.")
+    print(f"[SIGN] Используется signtool={signtool}, cert={thumbprint} ({SIGN_CERT_SUBJECT})")
+    for target in targets:
+        if target.is_file():
+            sign_file(target, signtool, thumbprint)
+    return thumbprint
+
+
 def build_installer(base_dir: Path) -> None:
     require_paths(base_dir)
     set_low_priority_and_build_affinity()
@@ -1735,6 +1887,9 @@ def build_installer(base_dir: Path) -> None:
     ensure_clean_dir(release_dir)
 
     staging_dir = build_pyinstaller_dist(base_dir, release_dir)
+
+    sign_targets = [staging_dir / rel for rel in SIGN_OWN_BINARIES]
+    sign_release_artifacts(sign_targets)
 
     template_path = base_dir / ISS_TEMPLATE
     generated_iss = TEMP_ROOT / "NovaInstaller.generated.iss"
@@ -1763,6 +1918,8 @@ def build_installer(base_dir: Path) -> None:
     installer_path = release_dir / INSTALLER_EXE_VERSIONED.format(version=version)
     if not installer_path.exists():
         raise RuntimeError(f"Installer was not created: {installer_path}")
+
+    sign_release_artifacts([installer_path])
 
     try:
         safe_rmtree(staging_dir)

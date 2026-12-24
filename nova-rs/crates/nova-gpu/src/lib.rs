@@ -12,7 +12,7 @@ mod shm;
 
 pub use context::GlContext;
 pub use renderer::{FrameInfo, Renderer};
-pub use shm::{process_cpu_seconds, FrameMap, Pacer};
+pub use shm::{process_cpu_seconds, FrameMap, Pacer, SeqWriter};
 
 /// Number of radiance cascades (manifest `cascades`).
 pub const CASCADES: i32 = 5;
@@ -67,10 +67,21 @@ pub(crate) fn texture_body(id: &str) -> Option<&'static str> {
     TEXTURES.iter().find(|(k, _)| *k == id).map(|(_, s)| *s)
 }
 
-/// Emission gain per texture from the manifest (`GAIN[key]||1` in the page).
+/// Emission gain per texture from the manifest (`GAIN[key]||1` in the page), cached once.
 pub fn gain(id: &str) -> f32 {
-    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap_or_default();
-    manifest["gain"][id].as_f64().map(|g| g as f32).filter(|g| *g != 0.0).unwrap_or(1.0)
+    static GAINS: std::sync::OnceLock<std::collections::HashMap<String, f32>> = std::sync::OnceLock::new();
+    let map = GAINS.get_or_init(|| {
+        let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap_or_default();
+        manifest["gain"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_f64().map(|g| g as f32).filter(|g| *g != 0.0).map(|g| (k.clone(), g)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    map.get(id).copied().unwrap_or(1.0)
 }
 
 /// Frame parameters, in the lab's units.

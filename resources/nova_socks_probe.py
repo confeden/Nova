@@ -27,6 +27,8 @@ import socket
 import struct
 import time
 
+import nova_native
+
 # 1.1.1.1 is Cloudflare's own anycast address, i.e. the near side of a WARP exit,
 # and port 80 keeps the exchange to one round trip with no crypto. The response is
 # usually a 301 to HTTPS -- irrelevant, a status line is already proof that the
@@ -156,6 +158,24 @@ def probe_socks5_payload(
     Never raises: every failure mode -- refused, half-open, silent after CONNECT,
     protocol garbage, budget exhausted -- is the same answer, "not usable".
     """
+    if request == DEFAULT_REQUEST and expect_prefix == DEFAULT_EXPECT_PREFIX:
+        try:
+            host_str = str(host or "127.0.0.1")
+            if host_str in ("127.0.0.1", "localhost", "::1"):
+                listening = nova_native.is_tcp_port_listening(int(port))
+                if listening is False:
+                    return False
+            native_ms = nova_native.probe_socks5(
+                int(port),
+                budget_sec=budget,
+                host=host_str,
+                target_ip=target_ip,
+                target_port=target_port,
+            )
+            if native_ms is not None:
+                return native_ms >= 1
+        except Exception:
+            pass
     deadline = Deadline(budget)
     sock = None
     try:

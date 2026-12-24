@@ -39,6 +39,8 @@ struct Slot {
 struct Overlay {
     tex: glow::Texture,
     mask: Option<glow::Texture>,
+    w: u32,
+    h: u32,
 }
 
 /// Hover glow state. `phase` is the linear progress 0..1 of the fade; strength = smoothstep(phase).
@@ -422,6 +424,43 @@ pub fn set_overlay_glass(
             return Err(format!("glass mask has {} bytes, want {}", m.len(), w * h));
         }
     }
+    if let Some(existing) = &self.overlay {
+        if existing.w == w && existing.h == h && existing.mask.is_some() == mask.is_some() {
+            let gl = self.ctx.gl();
+            unsafe {
+                gl.active_texture(glow::TEXTURE4);
+                gl.bind_texture(glow::TEXTURE_2D, Some(existing.tex));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+                if let (Some(mt), Some(m)) = (existing.mask, mask) {
+                    gl.active_texture(glow::TEXTURE5);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(mt));
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        glow::RED,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(m)),
+                    );
+                }
+                gl.active_texture(glow::TEXTURE0);
+            }
+            return Ok(());
+        }
+    }
     self.clear_overlay();
     let gl = self.ctx.gl();
     unsafe {
@@ -478,7 +517,7 @@ pub fn set_overlay_glass(
             mtex = Some(mt);
         }
         gl.active_texture(glow::TEXTURE0);
-        self.overlay = Some(Overlay { tex, mask: mtex });
+        self.overlay = Some(Overlay { tex, mask: mtex, w, h });
     }
     Ok(())
 }
@@ -771,6 +810,10 @@ pub fn set_fx_time(&mut self, t: f32) {
     /// Pipelined render: frame N is read into a PBO while frame N-1 (if any) is copied into `out`
     /// and returned. Call `flush` to get the last pending frame (e.g. before going idle).
     pub fn render_async(&mut self, p: &Params, out: &mut [u8]) -> Result<Option<FrameInfo>, String> {
+        self.render_async_with(p, out, || {})
+    }
+
+    pub fn render_async_with(&mut self, p: &Params, out: &mut [u8], before_copy: impl FnOnce()) -> Result<Option<FrameInfo>, String> {
         let cur = self.next;
         let prev = cur ^ 1;
         let (w, h) = (self.sw, self.sh);
@@ -800,7 +843,7 @@ pub fn set_fx_time(&mut self, t: f32) {
         }
         self.next = prev;
         if self.slots[prev].busy {
-            self.collect(prev, out).map(Some)
+            self.collect_with(prev, out, before_copy).map(Some)
         } else {
             Ok(None)
         }
@@ -808,15 +851,19 @@ pub fn set_fx_time(&mut self, t: f32) {
 
     /// Deliver the frame still pending in a PBO, if any.
     pub fn flush(&mut self, out: &mut [u8]) -> Result<Option<FrameInfo>, String> {
+        self.flush_with(out, || {})
+    }
+
+    pub fn flush_with(&mut self, out: &mut [u8], before_copy: impl FnOnce()) -> Result<Option<FrameInfo>, String> {
         let last = self.next ^ 1;
         if self.slots[last].busy {
-            self.collect(last, out).map(Some)
+            self.collect_with(last, out, before_copy).map(Some)
         } else {
             Ok(None)
         }
     }
 
-    fn collect(&mut self, i: usize, out: &mut [u8]) -> Result<FrameInfo, String> {
+    fn collect_with(&mut self, i: usize, out: &mut [u8], before_copy: impl FnOnce()) -> Result<FrameInfo, String> {
         let gl = self.ctx.gl();
         let slot = &mut self.slots[i];
         slot.busy = false;
@@ -830,6 +877,7 @@ pub fn set_fx_time(&mut self, t: f32) {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                 return Err("glMapBufferRange failed".into());
             }
+            before_copy();
             rgb_flipped(std::slice::from_raw_parts(ptr, len), w, h, out);
             gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);

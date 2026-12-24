@@ -52,8 +52,6 @@ var (
 	// registrationDNS is the bootstrap resolver list of register.go. The answers only confirm the
 	// pinned addresses: anything else is ignored, exactly as on Android.
 	registrationDNS = []string{
-		"111.88.96.50:53",
-		"111.88.96.51:53",
 		"1.1.1.1:53",
 		"1.0.0.1:53",
 		"8.8.8.8:53",

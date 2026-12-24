@@ -127,9 +127,9 @@ _CPU_TEXTURES = {'rain': 'splatter', 'ether': 'water', 'constellation': 'starfie
 # DEFAULT_HUE (31) is only the hue the preview atlas was baked at.
 DEFAULT_PREFERENCES = {
     'accent_hue': 27, 'theme': hue_theme_id(27), 'texture': 'marble',
-    'brightness': 80, 'texture_intensity': 0.2667, 'saturation': 100, 'speed': 25, 'warp': 30,
+    'brightness': 80, 'texture_intensity': 0.2667, 'saturation': 100, 'speed': 25, 'warp': 15,
     'variant': 0, 'temperature': 0, 'immersion': True, 'random_texture_on_start': True,
-    'sync_monitor': True, 'limit_30fps': False, 'custom_image': '',
+    'sync_monitor': True, 'limit_30fps': True, 'custom_image': '',
     # NOVA caption on the main window: the glass folds into pills around the text (true) or covers the cards (false).
     'glass_compact': False,
 }
@@ -196,10 +196,10 @@ def _preferences(values):
         'immersion': values.get('immersion', DEFAULT_PREFERENCES['immersion']) is True,
         'random_texture_on_start': values.get(
             'random_texture_on_start', DEFAULT_PREFERENCES['random_texture_on_start']) is True,
-        'sync_monitor': _flag(values, 'sync_monitor', True),
-        'limit_30fps': _flag(values, 'limit_30fps', False),
+        'sync_monitor': _flag(values, 'sync_monitor', DEFAULT_PREFERENCES['sync_monitor']),
+        'limit_30fps': _flag(values, 'limit_30fps', DEFAULT_PREFERENCES['limit_30fps']),
         'custom_image': custom if isinstance(custom, str) and len(custom) <= 1024 else '',
-        'glass_compact': _flag(values, 'glass_compact', False),
+        'glass_compact': _flag(values, 'glass_compact', DEFAULT_PREFERENCES['glass_compact']),
     }
 
 

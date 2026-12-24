@@ -40,6 +40,8 @@ import struct
 import threading
 import time
 
+import nova_native
+
 __all__ = [
     "METHOD_ICMP", "METHOD_TCP", "Result",
     "icmp_available", "icmp_rtt", "tcp_rtt", "probe_host", "probe_hosts",
@@ -171,12 +173,15 @@ def icmp_rtt(host, timeout_ms=DEFAULT_TIMEOUT_MS, resolve=None):
 
     `resolve` is the seam the tests use; it takes the host and returns an IPv4 literal or "".
     """
-    dll, handle = _icmp_handle()
-    if dll is None or not handle:
-        return None
     resolver = resolve or _resolve_v4
     address = resolver(host)
     if not address:
+        return None
+    native_ms = nova_native.icmp_rtt_ipv4(address, timeout_ms)
+    if native_ms is not None:
+        return native_ms
+    dll, handle = _icmp_handle()
+    if dll is None or not handle:
         return None
     try:
         dest = struct.unpack("<I", socket.inet_aton(address))[0]
@@ -300,6 +305,27 @@ def probe_hosts(targets, timeout_ms=DEFAULT_TIMEOUT_MS, max_workers=MAX_WORKERS,
             pass  # a window that cannot draw must not cost the measurement
 
     measured = {}
+    if plan and probe is None and should_stop is None and sleep is None and progress is None:
+        try:
+            native_res = nova_native.call("probe_hosts", {
+                "targets": {
+                    key: {"host": host, "ports": [int(p) for p in ports if isinstance(p, int) or str(p).isdigit()]}
+                    for key, host, ports in items if host
+                },
+                "timeout_ms": int(timeout_ms),
+                "max_workers": max(1, int(max_workers)),
+                "pace_ms": max(0, int(round(float(pace_sec) * 1000.0))),
+            })
+            if isinstance(native_res, dict):
+                return {
+                    key: Result(
+                        native_res[key].get("ms") if key in native_res else None,
+                        str(native_res[key].get("method") or "") if key in native_res else "",
+                    )
+                    for key, _host, _ports in items
+                }
+        except Exception:
+            pass
     if plan:
         probe_fn = probe or probe_host
         napper = sleep or time.sleep

@@ -1,0 +1,13 @@
+[package]
+name = "nova-routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "VPN slot policy, profile planning/validation, app routing and PAC route decisions."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"

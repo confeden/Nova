@@ -1,4 +1,8 @@
+"""Opera region/transport recovery state machine backed by Rust `nova-routing` (`nova_native`)."""
+
 from dataclasses import dataclass
+
+import nova_native
 
 
 def _normalize_country(value):
@@ -15,7 +19,7 @@ class OperaFailoverDecision:
 
 
 class OperaFailoverController:
-    """Pure state machine for Opera region/transport recovery."""
+    """State machine for Opera region/transport recovery delegating transitions to Rust."""
 
     def __init__(
         self,
@@ -30,8 +34,6 @@ class OperaFailoverController:
         self.warp_failure_limit = max(1, int(warp_failure_limit))
         self.retry_base_sec = max(30.0, float(retry_base_sec))
         self.retry_max_sec = max(self.retry_base_sec, float(retry_max_sec))
-        # The temporary EU -> AM fallback substitutes the region. Allowed only while the
-        # secondary VPN is on «Авто»; a region the user named is retried in place (I1).
         self.allow_alternate = bool(allow_alternate)
         self.desired_country = "EU"
         self.current_country = "EU"
@@ -43,6 +45,45 @@ class OperaFailoverController:
         self.next_desired_retry_ts = 0.0
         self.set_desired_country(desired_country)
 
+    def _state_dict(self):
+        return {
+            "desired_country": self.desired_country,
+            "current_country": self.current_country,
+            "transport": self.transport,
+            "full_proxy": self.full_proxy,
+            "direct_failures": self.direct_failures,
+            "warp_failures": self.warp_failures,
+            "retry_round": self.retry_round,
+            "next_desired_retry_ts": self.next_desired_retry_ts,
+            "direct_failure_limit": self.direct_failure_limit,
+            "warp_failure_limit": self.warp_failure_limit,
+            "retry_base_sec": self.retry_base_sec,
+            "retry_max_sec": self.retry_max_sec,
+            "allow_alternate": self.allow_alternate,
+        }
+
+    def _apply_step(self, action, **extra):
+        payload = {"action": action, "state": self._state_dict()}
+        payload.update(extra)
+        res = nova_native.call("opera_failover_step", payload)
+        st = res["state"]
+        self.desired_country = st["desired_country"]
+        self.current_country = st["current_country"]
+        self.transport = st["transport"]
+        self.full_proxy = st["full_proxy"]
+        self.direct_failures = int(st["direct_failures"])
+        self.warp_failures = int(st["warp_failures"])
+        self.retry_round = int(st["retry_round"])
+        self.next_desired_retry_ts = float(st["next_desired_retry_ts"])
+        self.allow_alternate = bool(st["allow_alternate"])
+        d = res["decision"]
+        return OperaFailoverDecision(
+            country=d["country"],
+            transport=d["transport"],
+            full_proxy=d["full_proxy"],
+            reason=d["reason"],
+        )
+
     def current_decision(self, reason=""):
         return OperaFailoverDecision(
             country=self.current_country,
@@ -52,57 +93,18 @@ class OperaFailoverController:
         )
 
     def set_desired_country(self, country):
-        country = _normalize_country(country)
-        self.desired_country = country
-        self.current_country = country
-        self.transport = "direct"
-        self.full_proxy = ""
-        self.direct_failures = 0
-        self.warp_failures = 0
-        self.retry_round = 0
-        self.next_desired_retry_ts = 0.0
-        return self.current_decision("desired-region")
+        return self._apply_step("set_desired_country", country=str(country or "EU"))
 
     def record_success(self, now):
-        if self.current_country == self.desired_country:
-            self.direct_failures = 0
-            self.warp_failures = 0
-            self.retry_round = 0
-            self.next_desired_retry_ts = 0.0
-        elif not self.next_desired_retry_ts:
-            self._schedule_desired_retry(now)
+        self._apply_step("record_success", now=float(now))
 
     def next_after_failure(self, now, warp_usable=False, warp_proxy=""):
-        now = float(now)
-        warp_proxy = str(warp_proxy or "").strip()
-
-        if self.current_country != self.desired_country:
-            if self.desired_retry_due(now):
-                return self.begin_desired_retry()
-            if not self.next_desired_retry_ts:
-                self._schedule_desired_retry(now)
-            return self.current_decision("alternate-retry")
-
-        if self.transport == "warp":
-            if not warp_usable or not warp_proxy:
-                return self._switch_to_alternate(now, "desired-warp-unavailable")
-            self.full_proxy = warp_proxy
-            self.warp_failures += 1
-            if self.warp_failures < self.warp_failure_limit:
-                return self.current_decision("desired-warp-retry")
-            return self._switch_to_alternate(now, "desired-warp-failed")
-
-        self.direct_failures += 1
-        if self.direct_failures < self.direct_failure_limit:
-            return self.current_decision("desired-direct-retry")
-
-        if self.desired_country == "EU" and warp_usable and warp_proxy:
-            self.transport = "warp"
-            self.full_proxy = warp_proxy
-            self.warp_failures = 0
-            return self.current_decision("desired-eu-over-warp")
-
-        return self._switch_to_alternate(now, "desired-direct-failed")
+        return self._apply_step(
+            "next_after_failure",
+            now=float(now),
+            warp_usable=bool(warp_usable),
+            warp_proxy=str(warp_proxy or ""),
+        )
 
     def desired_retry_due(self, now):
         return bool(
@@ -112,13 +114,7 @@ class OperaFailoverController:
         )
 
     def begin_desired_retry(self):
-        self.current_country = self.desired_country
-        self.transport = "direct"
-        self.full_proxy = ""
-        self.direct_failures = 0
-        self.warp_failures = 0
-        self.next_desired_retry_ts = 0.0
-        return self.current_decision("periodic-desired-retry")
+        return self._apply_step("begin_desired_retry")
 
     def runtime_label(self):
         region = "US" if self.current_country == "AM" else self.current_country
@@ -126,41 +122,7 @@ class OperaFailoverController:
 
     def set_allow_alternate(self, allowed):
         """Allow or forbid the EU -> AM fallback; forbidding it while on AM returns to EU at once."""
-        self.allow_alternate = bool(allowed)
-        if not self.allow_alternate and self.current_country != self.desired_country:
-            return self.begin_desired_retry()
-        return self.current_decision("alternate-policy")
-
-    def _switch_to_alternate(self, now, reason):
-        # Only EU has an explicit AM fallback, and only while the region is Nova's choice.
-        # A user-selected region is retried in place instead of silently changing to another one.
-        if self.desired_country != "EU":
-            self.direct_failures = 0
-            self.warp_failures = 0
-            return self.current_decision("desired-am-retry")
-        if not self.allow_alternate:
-            self.transport = "direct"
-            self.full_proxy = ""
-            self.direct_failures = 0
-            self.warp_failures = 0
-            return self.current_decision("desired-eu-retry")
-
-        self.current_country = "AM"
-        self.transport = "direct"
-        self.full_proxy = ""
-        self.direct_failures = 0
-        self.warp_failures = 0
-        self._schedule_desired_retry(now)
-        return self.current_decision(reason)
-
-    def _schedule_desired_retry(self, now):
-        delay = min(
-            self.retry_max_sec,
-            self.retry_base_sec * (2 ** min(self.retry_round, 6)),
-        )
-        self.retry_round += 1
-        self.next_desired_retry_ts = float(now) + delay
-        return delay
+        return self._apply_step("set_allow_alternate", allowed=bool(allowed))
 
 
 def build_full_dial_proxy_args(proxy):
@@ -172,21 +134,5 @@ DEFAULT_OPERA_FAKE_SNI = "www.microsoft.com"
 
 
 def build_fake_sni_args(domain=None):
-    """Подменить имя в ClientHello, которым opera-proxy зовёт свой эндпоинт.
-
-    По умолчанию opera-proxy отправляет туда настоящее имя (`eu1.sec-tunnel.com`
-    и подобные), и режут именно по нему. Измерено живьём на 77.111.244.47:
-    с настоящим SNI рукопожатие не доходит вовсе (таймаут 9.4 с), с нейтральным
-    именем сервер отвечает за 3.4 с, без SNI — TLS 1.3 за 1.3 с. Без подмены
-    opera-proxy зависал на выборе сервера и не открывал порт 1371 совсем.
-
-    Сквозные сертификаты от подмены не страдают: сервер SurfEasy на SNI не
-    смотрит, а внутренний TLS до сайта идёт своим чередом — проверено curl без
-    `-k`, 200 и с cloudflare.com, и с google.com. Регион тоже остаётся: выход
-    показал loc=NL, colo=AMS.
-
-    Пустая строка отключает подмену — на сети, где режут само подставляемое
-    имя, это может понадобиться.
-    """
     domain = DEFAULT_OPERA_FAKE_SNI if domain is None else str(domain or "").strip()
     return ["-fake-SNI", domain] if domain else []

@@ -1,7 +1,8 @@
 //! Named shared-memory frame slot for `gpu-serve`, and process CPU time.
 //!
-//! Layout: 32-byte header `[u64 seq][u32 w][u32 h][u32 stride][u32 reserved x3]`, then RGB8 top-down.
-//! The writer stores pixels and w/h/stride first and bumps `seq` last with release ordering.
+//! Layout: 32-byte header `[u64 seq][u32 w][u32 h][u32 stride][u32 reserved][u64 write_seq]`, then RGB8 top-down.
+//! A writer marks `write_seq = (next_seq << 1) | 1` (odd) before modifying pixels, stores geometry
+//! and `seq`, and finishes by storing `write_seq = seq << 1` (even) with release ordering.
 
 /// Header size in bytes.
 pub const HEADER: usize = 32;
@@ -68,7 +69,16 @@ mod imp {
             unsafe { std::slice::from_raw_parts_mut(self.view.Value.cast::<u8>().add(HEADER), self.size - HEADER) }
         }
 
-        /// Publish a frame whose pixels are already in `pixels()`: geometry first, `seq` last (release).
+        /// Returns a disjoint `(SeqWriter, pixels)` pair so callers can set the odd seqlock bit
+        /// immediately before copying into pixels while GPU draws finish.
+        pub fn split_writer(&mut self) -> (SeqWriter<'_>, &mut [u8]) {
+            let base = self.view.Value.cast::<u8>();
+            let write_seq = unsafe { &*base.add(24).cast::<AtomicU64>() };
+            let pixels = unsafe { std::slice::from_raw_parts_mut(base.add(HEADER), self.size - HEADER) };
+            (SeqWriter { write_seq }, pixels)
+        }
+
+        /// Publish a frame whose pixels are already in `pixels()`: geometry first, `seq`, then even `write_seq`.
         pub fn publish(&mut self, seq: u64, w: u32, h: u32) {
             unsafe {
                 let base = self.view.Value.cast::<u8>();
@@ -77,7 +87,19 @@ mod imp {
                 words.add(1).write_volatile(h);
                 words.add(2).write_volatile(w * 3);
                 (*base.cast::<AtomicU64>()).store(seq, Ordering::Release);
+                (*base.add(24).cast::<AtomicU64>()).store(seq << 1, Ordering::Release);
             }
+        }
+    }
+
+    pub struct SeqWriter<'a> {
+        write_seq: &'a AtomicU64,
+    }
+
+    impl SeqWriter<'_> {
+        pub fn begin_write(&self, next_seq: u64) {
+            self.write_seq.store((next_seq << 1) | 1, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
         }
     }
 
@@ -175,7 +197,18 @@ mod imp {
         pub fn pixels(&mut self) -> &mut [u8] {
             &mut []
         }
+        pub fn split_writer(&mut self) -> (SeqWriter<'_>, &mut [u8]) {
+            (SeqWriter { _p: std::marker::PhantomData }, &mut [])
+        }
         pub fn publish(&mut self, _seq: u64, _w: u32, _h: u32) {}
+    }
+
+    pub struct SeqWriter<'a> {
+        _p: std::marker::PhantomData<&'a ()>,
+    }
+
+    impl SeqWriter<'_> {
+        pub fn begin_write(&self, _next_seq: u64) {}
     }
 
     #[derive(Default)]
@@ -201,4 +234,28 @@ mod imp {
     }
 }
 
-pub use imp::{process_cpu_seconds, FrameMap, Pacer};
+pub use imp::{process_cpu_seconds, FrameMap, Pacer, SeqWriter};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_map_seqlock_marks_odd_before_publish() {
+        let name = format!("NovaGpuTest-{}", std::process::id());
+        let mut map = FrameMap::create(&name, 64).unwrap();
+        {
+            let (writer, px) = map.split_writer();
+            writer.begin_write(1);
+            px[0] = 42;
+        }
+        let base = map.pixels().as_ptr().wrapping_sub(HEADER);
+        let wseq_odd = unsafe { *(base.add(24) as *const u64) };
+        assert_eq!(wseq_odd & 1, 1);
+        map.publish(1, 2, 2);
+        let seq = unsafe { *(base as *const u64) };
+        let wseq_even = unsafe { *(base.add(24) as *const u64) };
+        assert_eq!(seq, 1);
+        assert_eq!(wseq_even, 2);
+    }
+}

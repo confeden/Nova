@@ -1020,6 +1020,12 @@ class NovaWfpTcpProxy:
                 "first_byte_timeout": 3.0,
             },
         }
+        if label == "warp-socks" and _vpn_slots is not None:
+            state = _egress_state()
+            if state is not None:
+                attempt = _vpn_slots.primary_attempt(state, timeout=2.5, first_byte_timeout=1.4)
+                if attempt is not None:
+                    return attempt
         if label == "opera-http" and _vpn_slots is not None:
             # The secondary slot: Opera's 1371, or Tor's HTTP CONNECT port when Tor is the reserve.
             state = _egress_state()
@@ -1087,12 +1093,22 @@ class NovaWfpTcpProxy:
         now = time.monotonic()
         if now < float(self._warp_socks_probe_until or 0.0):
             return bool(self._warp_socks_probe_ok)
+        port = 1370
+        if _vpn_slots is not None:
+            state = _egress_state()
+            if state is not None:
+                attempt = _vpn_slots.primary_attempt(state)
+                if not attempt or not attempt.get("port"):
+                    self._warp_socks_probe_ok = False
+                    self._warp_socks_probe_until = now + 0.7
+                    return False
+                port = int(attempt["port"])
         ok = False
         sock = None
         try:
             sock = socket.socket(AF_INET, socket.SOCK_STREAM)
             sock.settimeout(0.18)
-            ok = int(sock.connect_ex(("127.0.0.1", 1370))) == 0
+            ok = int(sock.connect_ex(("127.0.0.1", port))) == 0
         except Exception:
             ok = False
         finally:
@@ -1371,7 +1387,15 @@ class NovaWfpTcpProxy:
                             attempt["timeout"] = min(float(attempt.get("timeout") or 3.0), 1.1)
                             attempt["first_byte_timeout"] = min(float(attempt.get("first_byte_timeout") or 2.4), 1.1)
                 egress = str(attempt.get("egress") or "").strip().lower()
-                if label == "opera-http" and egress in ("tor", "profile"):
+                if label == "warp-socks" and egress in ("opera", "tor") and _vpn_slots is not None:
+                    fresh = _vpn_slots.primary_attempt({"primary": {"kind": egress}}) or {}
+                    if fresh:
+                        attempt["timeout"] = max(float(attempt.get("timeout") or 0.0), float(fresh.get("timeout") or 0.0))
+                        attempt["first_byte_timeout"] = max(
+                            float(attempt.get("first_byte_timeout") or 0.0),
+                            float(fresh.get("first_byte_timeout") or 0.0),
+                        )
+                elif label == "opera-http" and egress in ("tor", "profile"):
                     # The per-app caps above are tuned for Opera's ~1 s local CONNECT. Tor builds a
                     # circuit first and an own profile dials its node abroad per flow; capped the
                     # same way, every such attempt would time out. Each kind's own floor is in
@@ -2434,9 +2458,12 @@ class NovaWfpTcpProxy:
             try:
                 await asyncio.sleep(15.0)
                 if self._warp_socks_available():
-                    # Perform a tiny SOCKS5 request to keep the UDP tunnel warm!
+                    attempt = self._attempt_by_label("warp-socks") or {}
+                    if attempt.get("kind") != "socks5" or attempt.get("egress") == "tor":
+                        continue
+                    socks_port = int(attempt.get("port") or 1370)
                     reader, writer = await asyncio.wait_for(
-                        asyncio.open_connection("127.0.0.1", 1370),
+                        asyncio.open_connection("127.0.0.1", socks_port),
                         timeout=1.5
                     )
                     writer.write(b"\x05\x01\x00")

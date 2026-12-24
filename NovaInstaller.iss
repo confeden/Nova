@@ -183,16 +183,16 @@ begin
 
   Script :=
     '$ErrorActionPreference=''SilentlyContinue''; ' +
-    '$procs = Get-Process -Name Nova, winws, opera-proxy*, warp*, nova-go, nova-xray, nova-tor, nova-lyrebird -ErrorAction SilentlyContinue; ' +
+    '$procs = Get-Process -Name Nova, winws, opera-proxy*, warp*, nova-go, nova-xray, nova-tor, nova-lyrebird, nova-engine, nova-proxy, nova-tls-terminator -ErrorAction SilentlyContinue; ' +
     '$svc = Get-CimInstance Win32_SystemDriver -Filter "Name=''WinDivert''" -ErrorAction SilentlyContinue; ' +
     'if ($procs -or ($svc -and $svc.State -eq ''Running'')) { ' +
     '  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ' +
     '  if (-not $isAdmin) { ' +
-    '    Start-Process taskkill -ArgumentList ''/F /IM Nova.exe /IM winws.exe /IM winws_test.exe /IM opera-proxy* /IM warp.exe /IM wireproxy-awg.exe /IM nova-go.exe /IM nova-xray.exe /IM nova-tor.exe /IM nova-lyrebird.exe'' -Verb RunAs -WindowStyle Hidden -Wait; ' +
+    '    Start-Process taskkill -ArgumentList ''/F /IM Nova.exe /IM winws.exe /IM winws_test.exe /IM opera-proxy* /IM warp.exe /IM wireproxy-awg.exe /IM nova-go.exe /IM nova-xray.exe /IM nova-tor.exe /IM nova-lyrebird.exe /IM nova-engine.exe /IM nova-proxy.exe /IM nova-tls-terminator.exe'' -Verb RunAs -WindowStyle Hidden -Wait; ' +
     '    Start-Process sc.exe -ArgumentList ''stop NovaWARP'' -Verb RunAs -WindowStyle Hidden -Wait; ' +
     '    Start-Process sc.exe -ArgumentList ''stop WinDivert'' -Verb RunAs -WindowStyle Hidden -Wait; ' +
     '  } else { ' +
-    '    taskkill /F /IM Nova.exe /IM winws.exe /IM winws_test.exe /IM opera-proxy* /IM warp.exe /IM wireproxy-awg.exe /IM nova-go.exe /IM nova-xray.exe /IM nova-tor.exe /IM nova-lyrebird.exe; ' +
+    '    taskkill /F /IM Nova.exe /IM winws.exe /IM winws_test.exe /IM opera-proxy* /IM warp.exe /IM wireproxy-awg.exe /IM nova-go.exe /IM nova-xray.exe /IM nova-tor.exe /IM nova-lyrebird.exe /IM nova-engine.exe /IM nova-proxy.exe /IM nova-tls-terminator.exe; ' +
     '    sc.exe stop NovaWARP; ' +
     '    sc.exe stop WinDivert; ' +
     '  } ' +

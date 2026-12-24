@@ -395,7 +395,11 @@ pub fn serve() -> i32 {
     while !s.quit {
         if !s.active(&r) {
             // deliver the frame still in flight before going idle
-            match r.flush(map.pixels()) {
+            let flushed = {
+                let (writer, pixels) = map.split_writer();
+                r.flush_with(pixels, || writer.begin_write(seq + 1))
+            };
+            match flushed {
                 Ok(Some(info)) => publish(&mut map, &mut seq, info),
                 Ok(None) => {}
                 Err(e) => emit(&json!({ "error": e })),
@@ -447,7 +451,11 @@ pub fn serve() -> i32 {
         r.step_pointer(dt);
         r.step_hot(dt);
         s.dirty = false;
-        match r.render_async(&s.p, map.pixels()) {
+        let rendered = {
+            let (writer, pixels) = map.split_writer();
+            r.render_async_with(&s.p, pixels, || writer.begin_write(seq + 1))
+        };
+        match rendered {
             Ok(Some(info)) => publish(&mut map, &mut seq, info),
             Ok(None) => {}
             Err(e) => {

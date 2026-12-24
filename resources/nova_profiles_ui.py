@@ -58,7 +58,7 @@ GROUP_PROTON = "AWG Proton"
 GROUP_MASQUE = "MASQUE"
 GROUP_VLESS = "VLESS"
 GROUP_CUSTOM = "Custom"
-PROFILE_GROUPS = (GROUP_CLOUDFLARE, GROUP_MASQUE, GROUP_PROTON, GROUP_CUSTOM)
+PROFILE_GROUPS = (GROUP_PROTON, GROUP_CLOUDFLARE, GROUP_MASQUE, GROUP_CUSTOM)
 # Profile kinds, likewise repeated (nova_profiles.KIND_*): the file's own type, not its folder,
 # decides which helper starts it and therefore which group an import lands in.
 KIND_AWG = "awg"
@@ -82,13 +82,11 @@ SORTED_TABS = (GROUP_CUSTOM, TAB_NOVA)
 # list panel with rows of its own.
 TAB_SUBS = "subscriptions"
 TABS = (
+    (GROUP_PROTON, "AWG Proton"),
+    (TAB_NOVA, "Nova"),
     (GROUP_CLOUDFLARE, "AWG Cloudflare"),
     (GROUP_MASQUE, "MASQUE"),
-    (GROUP_PROTON, "AWG Proton"),
-    # The group's folder, its id prefix and everything stored under it stay "Custom"; only the
-    # caption says what is in it, because «Custom» alone told the owner nothing.
     (GROUP_CUSTOM, "Custom profiles"),
-    (TAB_NOVA, "Nova"),
     (TAB_SUBS, "Подписки"),
     (TAB_TOR, "Tor"),
 )

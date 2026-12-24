@@ -23,7 +23,8 @@ def test_owner_defaults_do_not_override_explicit_preferences(tmp_path):
     defaults = appearance.load_preferences(path)
     assert defaults["texture"] == "marble"
     assert (defaults["theme"], defaults["accent_hue"]) == ("hue27", 27)
-    assert (defaults["brightness"], defaults["saturation"], defaults["speed"], defaults["warp"]) == (80, 100, 25, 30)
+    assert (defaults["brightness"], defaults["saturation"], defaults["speed"], defaults["warp"]) == (80, 100, 25, 15)
+    assert defaults["limit_30fps"] is True
     assert defaults["random_texture_on_start"] is True
     assert defaults["texture_intensity"] == .2667
     assert defaults['random_texture_on_start'] is True

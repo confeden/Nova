@@ -160,12 +160,34 @@ def _default_secondary_attempt() -> Dict[str, object]:
         return {"kind": "http", "host": "127.0.0.1", "port": 1371, "label": "opera-http"}
 
 
+def _default_primary_attempt() -> Dict[str, object]:
+    global _default_egress_cache
+    try:
+        import os
+        import nova_vpn_slots
+
+        if _default_egress_cache is None:
+            here = os.path.dirname(os.path.abspath(__file__))
+            root = os.path.dirname(here)
+            if os.path.basename(root).lower() == "resources":
+                root = os.path.dirname(root)
+            _default_egress_cache = nova_vpn_slots.EgressStateCache(
+                os.path.join(root, "temp", nova_vpn_slots.EGRESS_STATE_FILENAME))
+        attempt = nova_vpn_slots.primary_attempt(_default_egress_cache.get())
+        if isinstance(attempt, dict) and attempt.get("port"):
+            return attempt
+    except Exception:
+        pass
+    return {"kind": "socks5", "host": "127.0.0.1", "port": 1370, "label": "warp-socks"}
+
+
 def _default_attempts() -> List[Dict[str, object]]:
-    return [
-        {"kind": "socks5", "host": "127.0.0.1", "port": 1370, "label": "warp-socks"},
+    attempts = [
+        _default_primary_attempt(),
         _default_secondary_attempt(),
         {"kind": "direct", "label": "direct"},
     ]
+    return [a for a in attempts if isinstance(a, dict)]
 
 
 def get_upstream_attempts() -> List[Dict[str, object]]:

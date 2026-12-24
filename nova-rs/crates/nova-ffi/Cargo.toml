@@ -1,0 +1,16 @@
+[package]
+name = "nova-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "C-ABI shared library exposing nova-routing decisions to Python via ctypes."
+
+[lib]
+name = "nova_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nova-routing = { workspace = true }
+serde_json = { workspace = true }

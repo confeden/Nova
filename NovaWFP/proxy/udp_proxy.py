@@ -82,12 +82,13 @@ def _egress_state():
 
 
 def _ai_apps_udp_labels():
-    """UDP of an AI app on «Авто»: SOCKS5 of the main slot when its exit is outside RU/BY; with no
-    suitable slot, direct only while DNS-AI carries the DNS. The second slot is HTTP CONNECT and has
-    no UDP, so when it is the only suitable one the app falls back to TCP (nothing leaks)."""
+    """UDP of an AI app on «Авто»: SOCKS5 of the primary slot when foreign and UDP-capable."""
     state = _egress_state()
     slots = _vpn_slots.ai_apps_auto_slots_from_state(state)
     if "primary" in slots:
+        primary = _vpn_slots.primary_attempt(state) if state else None
+        if primary and (primary.get("kind") != "socks5" or primary.get("egress") == "tor"):
+            return []
         return ["warp-socks"]
     if slots:
         return []

@@ -25,9 +25,10 @@ import nova_desktop_ui as ui
 import nova_gpu
 
 FAKE_ENGINE = '''
-import json, mmap, os, struct, sys, time
+import json, mmap, os, struct, sys, threading, time
 mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
 log_path = os.environ.get("FAKE_LOG")
+_lock = threading.Lock()
 
 def say(obj):
     sys.stdout.write(json.dumps(obj) + chr(10))
@@ -46,15 +47,27 @@ mm = mmap.mmap(-1, size, tagname=name)
 say({"ready": True, "map": name, "size": size, "gl": "fake", "version": "3.3",
      "protocol": 1 if mode == "oldproto" else 2, "has_overlay": True})
 w = h = seq = 0
+state = {"fps": 60.0, "anim": True, "paused": False, "quit": False}
 
 def frame():
     global seq
-    seq += 1
-    px = bytes([seq % 250 + 1]) * (w * h * 3)
-    mm[32:32 + len(px)] = px
-    mm[8:20] = struct.pack("<III", w, h, w * 3)
-    mm[0:8] = struct.pack("<Q", seq)
-    say({"frame": seq, "ms": 0.5})
+    with _lock:
+        if w <= 0 or h <= 0 or state["quit"]:
+            return
+        seq += 1
+        px = bytes([seq % 250 + 1]) * (w * h * 3)
+        mm[32:32 + len(px)] = px
+        mm[8:20] = struct.pack("<III", w, h, w * 3)
+        mm[0:8] = struct.pack("<Q", seq)
+        say({"frame": seq, "ms": 0.5})
+
+if mode == "stream":
+    def _stream_loop():
+        while not state["quit"]:
+            if w > 0 and state["anim"] and not state["paused"]:
+                frame()
+            time.sleep(1.0 / max(1.0, state["fps"]))
+    threading.Thread(target=_stream_loop, daemon=True).start()
 
 for line in sys.stdin:
     cmd = json.loads(line)
@@ -69,13 +82,25 @@ for line in sys.stdin:
     if kind == "quit":
         if mode == "deaf":
             continue
+        state["quit"] = True
         break
     if kind == "size":
         w, h = cmd["w"], cmd["h"]
         frame()
         if mode == "crash":
             os._exit(7)
-    elif kind in ("config", "pointer", "pause", "overlay"):
+    elif kind == "config":
+        if "fps" in cmd:
+            state["fps"] = float(cmd["fps"])
+        if "anim" in cmd:
+            state["anim"] = bool(cmd["anim"])
+        if w:
+            frame()
+    elif kind == "pause":
+        state["paused"] = bool(cmd.get("on"))
+        if w:
+            frame()
+    elif kind in ("pointer", "overlay"):
         if w:
             frame()
 '''
@@ -166,7 +191,7 @@ class HelperTests(unittest.TestCase):
         config = nova_gpu.config_from_prefs(prefs, "#50C878", 60)
         self.assertEqual(config["texture"], "fractal")
         self.assertEqual(config["seed"], 7.0)
-        self.assertEqual((config["warp"], config["glow"], config["fps"], config["anim"]), (30, 100, 60, True))
+        self.assertEqual((config["warp"], config["glow"], config["fps"], config["anim"]), (15, 100, 60, True))
         self.assertEqual(config["accent"], 27)
         self.assertEqual(nova_gpu.config_from_prefs(dict(prefs, accent_hue=7), "#50C878", 60)["accent"], 7)
         self.assertEqual((config["intensity"], config["speed"], config["sat"]), (80, 25, 100))
@@ -242,6 +267,20 @@ class ReadFrameTests(unittest.TestCase):
             struct.pack_into("<Q", buf, 0, 2)
 
         self.assertIsNone(nova_gpu.read_frame(buf, retries=1, _after_copy=writer_publishes))
+
+    def test_rejects_odd_or_changed_seqlock_write_seq(self):
+        import struct
+        buf = make_buffer(1, 4, 3, 1)
+        struct.pack_into("<Q", buf, 24, 3)  # odd -> write in progress
+        self.assertIsNone(nova_gpu.read_frame(buf, retries=2))
+
+        buf2 = make_buffer(1, 4, 3, 1)
+        struct.pack_into("<Q", buf2, 24, 2)
+
+        def mid_write():
+            struct.pack_into("<Q", buf2, 24, 4)
+
+        self.assertIsNone(nova_gpu.read_frame(buf2, retries=1, _after_copy=mid_write))
 
 
 class EngineTests(unittest.TestCase):
@@ -461,7 +500,7 @@ class SceneWiringTests(unittest.TestCase):
     def scene(self, mode="ok", **prefs):
         engine = nova_gpu.GpuEngine(argv=[sys.executable, self.script, mode],
                                     temp_dir=os.path.join(self.temporary.name, "temp"))
-        canvas = tk.Canvas(self.root, width=560, height=420)
+        canvas = tk.Canvas(self.root, width=560, height=480)
         canvas.pack()
         self.root.update()
         values = dict(nova_appearance.DEFAULT_PREFERENCES, texture="fractal")
@@ -469,7 +508,7 @@ class SceneWiringTests(unittest.TestCase):
         scene = ui.DesktopScene(canvas, values, "test", preferences_path=Path(self.temporary.name) / "appearance.json",
                                 gpu=engine)
         self.scenes.append(scene)
-        scene.draw(560, 420)
+        scene.draw(560, 480)
         return scene, engine
 
     def pump(self, predicate, timeout=6):
@@ -491,16 +530,16 @@ class SceneWiringTests(unittest.TestCase):
     def test_gpu_frames_reach_the_canvas_with_overlay_size_and_config(self):
         scene, engine = self.scene()
         self.assertTrue(self.pump(lambda: scene._gpu_mode and scene._gpu_photo is not None))
-        self.assertEqual((scene._gpu_photo.width(), scene._gpu_photo.height()), (560, 420))
+        self.assertEqual((scene._gpu_photo.width(), scene._gpu_photo.height()), (560, 480))
         self.assertEqual(scene.canvas.itemcget(scene._background, "image"), str(scene._gpu_photo))
         self.assertTrue(self.pump(lambda: any(c["cmd"] == "overlay" for c in self.commands())))
         by_kind = {}
         for command in self.commands():
             by_kind.setdefault(command["cmd"], command)
-        self.assertEqual((by_kind["size"]["w"], by_kind["size"]["h"]), (560, 420))
-        self.assertEqual(by_kind["overlay"]["bytes"], 560 * 420 * 4)
+        self.assertEqual((by_kind["size"]["w"], by_kind["size"]["h"]), (560, 480))
+        self.assertEqual(by_kind["overlay"]["bytes"], 560 * 480 * 4)
         self.assertEqual(by_kind["config"]["texture"], "fractal")
-        self.assertEqual(by_kind["config"]["warp"], 30)
+        self.assertEqual(by_kind["config"]["warp"], 15)
         # the CPU worker produces no picture while the GPU owns the background
         self.assertTrue(self.pump(lambda: not scene._render_pending))
 
@@ -509,13 +548,13 @@ class SceneWiringTests(unittest.TestCase):
         self.assertTrue(self.pump(lambda: sum(c["cmd"] == "overlay" for c in self.commands()) >= 1))
         self.pump(lambda: False, 0.4)
         before = sum(c["cmd"] == "overlay" for c in self.commands())
-        scene.draw(560, 420)
+        scene.draw(560, 480)
         self.pump(lambda: False, 0.4)
         self.assertEqual(sum(c["cmd"] == "overlay" for c in self.commands()), before)
-        scene.draw(600, 440)
+        scene.draw(600, 500)
         self.assertTrue(self.pump(lambda: sum(c["cmd"] == "overlay" for c in self.commands()) == before + 1))
         sizes = [(c["w"], c["h"]) for c in self.commands() if c["cmd"] == "size"]
-        self.assertEqual(sizes[-1], (600, 440))
+        self.assertEqual(sizes[-1], (600, 500))
 
     def test_connecting_rebuilds_waves_then_restores_the_plain_overlay(self):
         scene, engine = self.scene()
@@ -538,7 +577,7 @@ class SceneWiringTests(unittest.TestCase):
     def test_pointer_is_sent_in_lab_coordinates_and_throttled(self):
         scene, engine = self.scene()
         self.assertTrue(self.pump(lambda: scene._gpu_mode))
-        scene.canvas.event_generate("<Motion>", x=280, y=210)
+        scene.canvas.event_generate("<Motion>", x=280, y=240)
         self.assertTrue(self.pump(lambda: any(c["cmd"] == "pointer" for c in self.commands())))
         first = [c for c in self.commands() if c["cmd"] == "pointer"][0]
         self.assertAlmostEqual(first["x"], 0, places=3)
@@ -548,7 +587,7 @@ class SceneWiringTests(unittest.TestCase):
         self.pump(lambda: False, 0.5)
         pointers = [c for c in self.commands() if c["cmd"] == "pointer"]
         self.assertLess(len(pointers), 30, "pointer events are not throttled")
-        self.assertAlmostEqual(pointers[-1]["x"], nova_gpu.pointer_to_lab(59, 10, 560, 420)[0], places=3)
+        self.assertAlmostEqual(pointers[-1]["x"], nova_gpu.pointer_to_lab(59, 10, 560, 480)[0], places=3)
         scene.canvas.event_generate("<Leave>", x=5, y=5)
         self.assertTrue(self.pump(lambda: [c for c in self.commands() if c["cmd"] == "pointer"][-1]["in"] is False))
 
@@ -654,6 +693,42 @@ class SceneWiringTests(unittest.TestCase):
         self.assertTrue(self.pump(lambda: scene._gpu_mode))
         scene.draw(1800, 900)
         self.assertTrue(self.pump(lambda: not scene._gpu_mode))
+
+    def test_hires_timer_is_released_when_immersion_is_off_and_idle(self):
+        with mock.patch.object(nova_gpu, "hires_timer") as hires_mock:
+            scene, engine = self.scene(immersion=False)
+            self.assertTrue(self.pump(lambda: scene._gpu_mode and scene._gpu_sent is not None))
+            scene._gpu_fast_until = 0.0
+            scene._gpu_sync_hires()
+            self.assertFalse(scene._gpu_hires)
+            self.assertFalse(hires_mock.call_args.args[0])
+
+    def test_idle_cursor_keeps_smooth_fps_and_unfocused_stays_15_not_3(self):
+        with mock.patch.object(nova_gpu, "target_fps", return_value=60):
+            scene, engine = self.scene("stream", immersion=True)
+            self.assertTrue(self.pump(lambda: scene._gpu_mode and scene._gpu_seq >= 1 and scene._gpu_sent is not None))
+            # Focused with stationary/outside cursor (_gpu_fast_until expired): keep pumping smooth frames
+            scene._gpu_fast_until = 0.0
+            seq0 = scene._gpu_seq
+            self.pump(lambda: False, 0.45)
+            delta_focused = scene._gpu_seq - seq0
+            self.assertGreaterEqual(delta_focused, 15, f"expected smooth focused pumping, got {delta_focused} frames")
+            self.assertLess(scene._gpu_poll_due - time.monotonic(), 0.05)
+
+            # Unfocused with stationary/outside cursor: smooth 15 FPS, not 250 ms (~3.4 FPS)
+            scene._window_focused = False
+            fps = scene._gpu_fps()
+            self.assertEqual(fps, 15)
+            scene._gpu_frame_ms = 1000 / fps
+            scene._gpu.configure(fps=fps)
+            scene._gpu_sync_hires()
+            scene._gpu_fast_until = 0.0
+            self.pump(lambda: False, 0.1)
+            seq1 = scene._gpu_seq
+            self.pump(lambda: False, 0.65)
+            delta_unfocused = scene._gpu_seq - seq1
+            self.assertGreaterEqual(delta_unfocused, 7, f"expected ~15 FPS unfocused, got {delta_unfocused} frames")
+            self.assertFalse(scene._gpu_hires)
 
     def test_env_switch_disables_the_gpu_path(self):
         with mock.patch.dict(os.environ, NOVA_GPU="0"):

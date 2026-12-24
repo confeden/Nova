@@ -14,10 +14,12 @@ members = [
     "crates/nova-gpu",
     "crates/nova-cli",
     "crates/nova-general",
+    "crates/nova-routing",
+    "crates/nova-ffi",
 ]
 
 [workspace.package]
-version = "1.46.4"
+version = "1.47.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Brent"]

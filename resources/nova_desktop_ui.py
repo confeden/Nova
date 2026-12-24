@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -21,7 +22,42 @@ import nova_gpu
 
 
 MIN_WIDTH = 560
-MIN_HEIGHT = 420
+MIN_HEIGHT = 476
+DEFAULT_LOG_WIDTH = 700
+DEFAULT_LOG_HEIGHT = 450
+MIN_LOG_WIDTH = 400
+MIN_LOG_HEIGHT = 200
+
+_LOG_SIZE_RE = re.compile(r"^\s*(\d+)x(\d+)")
+_LOG_GEOMETRY_RE = re.compile(r"^\s*(\d+)x(\d+)(?:[+-]-?\d+[+-]-?\d+)?\s*$")
+
+
+def normalize_log_size(value, minimum=(DEFAULT_LOG_WIDTH, DEFAULT_LOG_HEIGHT)):
+    """Return (width, height) clamped to at least `minimum`, falling back on invalid/collapsed sizes."""
+    min_w, min_h = int(minimum[0]), int(minimum[1])
+    w = h = None
+    if isinstance(value, (tuple, list)) and len(value) >= 2:
+        try:
+            w, h = int(value[0]), int(value[1])
+        except (TypeError, ValueError):
+            w = h = None
+    elif isinstance(value, str):
+        match = _LOG_SIZE_RE.match(value)
+        if match:
+            w, h = int(match.group(1)), int(match.group(2))
+    if w is None or h is None:
+        return min_w, min_h
+    return max(min_w, w), max(min_h, h)
+
+
+def valid_log_geometry(geometry, minimum=(MIN_LOG_WIDTH, MIN_LOG_HEIGHT)):
+    """Return True if `geometry` is a well-formed Tk geometry string at least `minimum` in size."""
+    if not isinstance(geometry, str):
+        return False
+    match = _LOG_GEOMETRY_RE.match(geometry)
+    if not match:
+        return False
+    return int(match.group(1)) >= int(minimum[0]) and int(match.group(2)) >= int(minimum[1])
 
 CONNECTED_TEXT = "АКТИВНО : РАБОТАЕТ"
 # Every label the connect sequence passes through before «АКТИВНО». The rings belong to all of them.
@@ -41,6 +77,7 @@ PREFERENCES_SAVE_QUIET_S = 0.6
 # windows need for building and painting. Checked at most every SECONDARY_CHECK_S.
 SECONDARY_WINDOW_FPS = 30
 SECONDARY_CHECK_S = 0.25
+UNFOCUSED_WINDOW_FPS = 15
 
 
 class ConnectionStateTracker(object):
@@ -139,26 +176,33 @@ def _slot_geometry(width, scale):
 def main_layout(width, height, scale=1.0):
     """One geometry source for the background, captions and live controls."""
     extra = max(0, height - MIN_HEIGHT * scale)
-    hero_bottom = round(224 * scale + extra * 0.4)
-    routes_top = hero_bottom + round(12 * scale)
+    hero_bottom = round(204 * scale + extra * 0.35)
+    routes_top = hero_bottom + round(10 * scale)
+    routes_bottom = height - round(66 * scale)
     return {
         "hero": (round(20 * scale), round(72 * scale), width - round(20 * scale), hero_bottom),
-        "routes": (round(20 * scale), routes_top, width - round(20 * scale), height - round(70 * scale)),
-        "status": (width / 2, round(109 * scale + extra * 0.2)),
-        "action": (width / 2, round(169 * scale + extra * 0.2)),
+        "routes": (round(20 * scale), routes_top, width - round(20 * scale), routes_bottom),
+        "status": (width / 2, round(100 * scale + extra * 0.16)),
+        "action": (width / 2, round(156 * scale + extra * 0.16)),
         # The update notice sits in the header, centred between the NOVA chip and «Оформление», a little
         # above their row so it reads as a notification rather than as a button of the hero card.
         "update": (width / 2, round(22 * scale)),
-        "header_y": round(31 * scale), "route_heading_y": routes_top + round(20 * scale),
-        "route_heading": (round(40 * scale), routes_top + round(20 * scale)),
-        "slot_label_y": routes_top + round(50 * scale),
-        "slot_y": routes_top + round(75 * scale),
+        "header_y": round(31 * scale), "route_heading_y": routes_top + round(18 * scale),
+        "route_heading": (round(40 * scale), routes_top + round(18 * scale)),
+        "slot_label_y": routes_top + round(46 * scale),
+        "slot_y": routes_top + round(71 * scale),
         "slot_x": round(40 * scale), "slot_width": width - round(80 * scale),
         # Two equal slot buttons about the centre line, as wide as the word «Дополнительный».
         "slot_button_w": round(112 * scale), "slot_next_w": round(34 * scale),
         "slot_button_centers": (_slot_geometry(width, scale)[0], _slot_geometry(width, scale)[2]),
         "slot_next_centers": (_slot_geometry(width, scale)[1], _slot_geometry(width, scale)[3]),
-        "footer_y": height - round(50 * scale),
+        "selector_rect": (
+            round(32 * scale),
+            routes_top + round(34 * scale),
+            width - round(32 * scale),
+            routes_bottom - round(10 * scale),
+        ),
+        "footer_y": height - round(46 * scale),
         "links_y": height - round(18 * scale),
     }
 
@@ -200,27 +244,41 @@ def tube_core(color):
     if rgb is None:
         return color
     hue, _light, saturation = colorsys.rgb_to_hls(*(value / 255 for value in rgb))
-    return "#%02x%02x%02x" % tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .93, saturation))
+    return "#%02x%02x%02x" % tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .96, saturation))
 
 
 def status_glow(text, pixel_size, color):
-    """Neon-tube halo in three layers (wide soft, tight, a hugging pale rim); the sharp native Tk caption in the
-    hot-core colour stays above it."""
+    """Neon-tube halo with saturated outer aura, a dark separation backing behind the strokes, and a crisp tight rim;
+    the sharp native Tk caption in the hot-core colour stays above it."""
     rgb = _hex_rgb(color) or (255, 255, 255)
     hue, _light, saturation = colorsys.rgb_to_hls(*(value / 255 for value in rgb))
-    rim = tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .72, saturation))
+    vivid_sat = min(1.0, max(saturation, 0.92))
+    outer_rgb = tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .46, vivid_sat))
+    mid_rgb = tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .44, 1.0))
+    rim_rgb = tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .56, 1.0))
+    dark_rgb = tuple(round(value * 255) for value in colorsys.hls_to_rgb(hue, .04, min(0.65, vivid_sat)))
     font = ImageFont.truetype("seguisb.ttf", max(1, round(pixel_size)))
     bounds = font.getbbox(text)
     unit = pixel_size / 25
-    layers = ((16 * unit, 1.6, rgb), (6 * unit, 2.0, rgb), (2.5 * unit, 2.2, rim))
+    layers = (
+        (15.0 * unit, 1.25, outer_rgb, 0),
+        (6.0 * unit, 1.50, mid_rgb, 0),
+        (2.6 * unit, 0.92, dark_rgb, round(0.8 * unit)),
+        (1.4 * unit, 1.35, rim_rgb, 0),
+    )
     pad = max(8, round(layers[0][0] * 3))
-    mask = Image.new("L", (bounds[2] - bounds[0] + pad * 2, bounds[3] - bounds[1] + pad * 2))
+    size = (bounds[2] - bounds[0] + pad * 2, bounds[3] - bounds[1] + pad * 2)
+    mask = Image.new("L", size)
     ImageDraw.Draw(mask).text((pad - bounds[0], pad - bounds[1]), text, font=font, fill=255)
-    glow = Image.new("RGBA", mask.size, (0, 0, 0, 0))
-    for radius, strength, tint in layers:
-        alpha = mask.filter(ImageFilter.GaussianBlur(max(1.0, radius))).point(
+    glow = Image.new("RGBA", size, (0, 0, 0, 0))
+    for radius, strength, tint, dy in layers:
+        src_mask = mask
+        if dy:
+            src_mask = Image.new("L", size)
+            src_mask.paste(mask, (0, dy))
+        alpha = src_mask.filter(ImageFilter.GaussianBlur(max(1.0, radius))).point(
             lambda value, k=strength: min(255, int(value * k)))
-        layer = Image.new("RGBA", mask.size, tint)
+        layer = Image.new("RGBA", size, tint)
         layer.putalpha(alpha)
         glow = Image.alpha_composite(glow, layer)
     return glow
@@ -446,12 +504,13 @@ def _draw_app_icon(size, accent):
 class DesktopScene:
     """Render one continuous textured surface, including translucent cards, off-thread."""
 
-    def __init__(self, canvas, appearance, version, preferences_path=None, on_error=None, gpu=None):
+    def __init__(self, canvas, appearance, version, preferences_path=None, on_error=None, gpu=None, selector_mode=False):
         self.canvas = canvas
         self.appearance = dict(appearance)
         self.version = version
         self.preferences_path = preferences_path
         self.on_error = on_error
+        self.selector_mode = bool(selector_mode)
         self.scale = display_scale(canvas)
         self._requests = queue.Queue()
         self._results = queue.Queue()
@@ -500,13 +559,18 @@ class DesktopScene:
         self._gpu_poll_id = None
         self._gpu_poll_due = 0.
         self._gpu_fast_until = 0.
+        self._gpu_last_frame_at = 0.
         self._gpu_paused = None
         self._gpu_sent = None
         self._gpu_surface = None
+        self._hot_key = None
         self._gpu_pointer_at = 0.
         self._gpu_pointer_job = None
         self._gpu_pointer_last = None
         self._gpu_hires = False
+        self._hot_key = None
+        self._window_focused = True
+        self._focus_job = None
         self._gpu_frame_ms = 1000 / 60
         self._secondary_open = False
         self._secondary_checked = 0.
@@ -514,6 +578,12 @@ class DesktopScene:
         self._worker.start()
         self._poll_id = canvas.after(40, self._poll)
         canvas.bind("<Destroy>", self._on_destroy, add="+")
+        try:
+            top = canvas.winfo_toplevel()
+            top.bind("<FocusIn>", self._on_focus_event, add="+")
+            top.bind("<FocusOut>", self._on_focus_event, add="+")
+        except tk.TclError:
+            pass
         self._gpu_setup(gpu)
         self._schedule_animation()
 
@@ -538,10 +608,10 @@ class DesktopScene:
             self.canvas.after_cancel(self._poll_id)
             if self._animation_id is not None:
                 self.canvas.after_cancel(self._animation_id)
-            for job in (self._gpu_poll_id, self._gpu_pointer_job, self._gpu_restart_job):
+            for job in (self._gpu_poll_id, self._gpu_pointer_job, self._gpu_restart_job, self._focus_job):
                 if job is not None:
                     self.canvas.after_cancel(job)
-            self._gpu_poll_id = self._gpu_pointer_job = self._gpu_restart_job = None
+            self._gpu_poll_id = self._gpu_pointer_job = self._gpu_restart_job = self._focus_job = None
             if self._gpu is not None:
                 # No waiting on the Tk thread: stdin closes, so the engine ends even if Nova dies first.
                 self._gpu.stop(wait=0)
@@ -580,11 +650,17 @@ class DesktopScene:
         if self._gpu_mode:
             # The GPU animates by itself; only the connection waves (an overlay) cost CPU, at <= 20 Hz.
             if self._connection == "connecting":
-                self._animation_id = self.canvas.after(50 if self.canvas.winfo_viewable() else 1000, self._animate)
+                wave_ms = 50 if self._window_focused else 100
+                self._animation_id = self.canvas.after(wave_ms if self.canvas.winfo_viewable() else 1000, self._animate)
             return
         if self._connection == "connecting" or (
                 self.appearance.get("immersion") and self.appearance["texture"] not in ("none", "custom")):
-            delay = 16 if not self._refresh_secondary_open() else round(1000 / SECONDARY_WINDOW_FPS)
+            if not self._window_focused:
+                delay = round(1000 / UNFOCUSED_WINDOW_FPS)
+            elif self._refresh_secondary_open():
+                delay = round(1000 / SECONDARY_WINDOW_FPS)
+            else:
+                delay = 16
             self._animation_id = self.canvas.after(delay if self.canvas.winfo_viewable() else 1000, self._animate)
 
     def _secondary_window_open(self):
@@ -620,7 +696,47 @@ class DesktopScene:
 
     def _gpu_fps(self):
         fps = max(1, nova_gpu.target_fps(self.appearance))
-        return min(fps, SECONDARY_WINDOW_FPS) if self._secondary_open else fps
+        if self._secondary_open:
+            fps = min(fps, SECONDARY_WINDOW_FPS)
+        if not self._window_focused:
+            fps = min(fps, UNFOCUSED_WINDOW_FPS)
+        return fps
+
+    def _on_focus_event(self, _event=None):
+        if self._closed:
+            return
+        if self._focus_job is not None:
+            try:
+                self.canvas.after_cancel(self._focus_job)
+            except tk.TclError:
+                pass
+        try:
+            self._focus_job = self.canvas.after(80, self._sync_focus_state)
+        except tk.TclError:
+            self._focus_job = None
+
+    def _sync_focus_state(self):
+        self._focus_job = None
+        if self._closed:
+            return
+        try:
+            top = self.canvas.winfo_toplevel()
+            if not top.winfo_viewable():
+                return
+            focused = top.focus_displayof() is not None
+        except tk.TclError:
+            return
+        if focused == self._window_focused:
+            return
+        self._window_focused = focused
+        if self._gpu_mode and self._gpu is not None:
+            fps = self._gpu_fps()
+            self._gpu_frame_ms = 1000 / fps
+            self._gpu.configure(fps=fps)
+            self._gpu_sync_hires()
+            if focused:
+                self._gpu_kick()
+        self._schedule_animation()
 
     def _animate(self):
         self._animation_id = None
@@ -777,13 +893,17 @@ class DesktopScene:
     def _plates_redraw(self):
         self._plate_job = None
         if not self._closed:
-            self.draw(*self._size)
+            self.draw(*self._size, frame=(self._connection, time.monotonic() - self._animation_start))
 
     def set_hot(self, rect, radius=0):
         """Hover glow on a plate. True when the GPU background draws it (callers then skip their own glow)."""
         engine = self._gpu
         if not self._gpu_mode or engine is None or "hot" not in engine.features:
             return False
+        key = (tuple(round(float(v), 1) for v in rect) if rect is not None else None, round(float(radius), 1))
+        if key == self._hot_key:
+            return True
+        self._hot_key = key
         engine.set_hot(rect, radius, reach=26 * self.scale)
         self._gpu_kick()
         return True
@@ -1049,17 +1169,34 @@ class DesktopScene:
         self._gpu_poll_id = self.canvas.after(delay, self._gpu_poll)
 
     def _gpu_kick(self):
-        """Something was sent that will produce a frame: poll fast for a while."""
+        """Something was sent that will produce a frame: poll briefly at high cadence."""
         if self._gpu is None or self._closed:
             return
-        self._gpu_fast_until = time.monotonic() + 0.5
-        self._gpu_schedule(2)
+        self._gpu_fast_until = time.monotonic() + 0.35
+        self._gpu_sync_hires()
+        self._gpu_schedule(4)
 
     def _gpu_hires_timer(self, enable):
-        """1 ms system timer while frames are flowing, so Tk's after() stops quantising to 15.6 ms."""
+        """1 ms system timer while actively animating in focus, releasing Windows 1 kHz timer when idle."""
         if enable != self._gpu_hires:
             self._gpu_hires = enable
             nova_gpu.hires_timer(enable)
+
+    def _gpu_animating(self):
+        try:
+            speed = float(self.appearance.get("speed", 100))
+        except (TypeError, ValueError):
+            speed = 100.0
+        return bool(self.appearance.get("immersion")) and speed > 0.0
+
+    def _gpu_sync_hires(self):
+        need = bool(
+            self._gpu_mode
+            and not self._gpu_paused
+            and self._window_focused
+            and (self._gpu_animating() or time.monotonic() < self._gpu_fast_until)
+        )
+        self._gpu_hires_timer(need)
 
     def _gpu_wanted(self):
         engine = self._gpu
@@ -1088,6 +1225,7 @@ class DesktopScene:
         self._gpu_paused = None
         self._gpu_sent = None
         self._gpu_surface = None
+        self._hot_key = None
         if self._animation_id is not None:
             self.canvas.after_cancel(self._animation_id)
             self._animation_id = None
@@ -1098,6 +1236,7 @@ class DesktopScene:
 
     def _gpu_leave(self):
         self._gpu_mode = False
+        self._hot_key = None
         self._gpu_hires_timer(False)
         self._gpu_photo = None
         self._gpu_paused = None
@@ -1162,7 +1301,7 @@ class DesktopScene:
             return
         if paused != self._gpu_paused:
             self._gpu_paused = paused
-            self._gpu_hires_timer(not paused and self._gpu_mode)
+            self._gpu_sync_hires()
             self._gpu.set_paused(paused)
             if not paused:
                 self._gpu_kick()
@@ -1179,11 +1318,18 @@ class DesktopScene:
             if self._gpu_mode:
                 self._gpu_sync_visibility()
                 self._refresh_secondary_open()
-                if self._gpu_show_frame():
-                    # The next frame is due in about one frame time: sleep most of it, then poll finely.
-                    delay = max(2, int(self._gpu_frame_ms * 0.7))
-                elif time.monotonic() < self._gpu_fast_until:
-                    delay = 2
+                shown = self._gpu_show_frame()
+                now = time.monotonic()
+                if not self._gpu_paused:
+                    if shown:
+                        delay = max(4, int(self._gpu_frame_ms * 0.75))
+                    elif self._gpu_animating() or now < self._gpu_fast_until:
+                        rem_ms = self._gpu_frame_ms - (now - self._gpu_last_frame_at) * 1000.0
+                        if rem_ms > 4.0:
+                            delay = max(4, min(int(self._gpu_frame_ms), int(rem_ms * 0.75)))
+                        else:
+                            delay = 3 if self._gpu_hires else 8
+                self._gpu_sync_hires()
             elif self._gpu.state in ("new", "starting"):
                 delay = 100
         except Exception:
@@ -1206,12 +1352,14 @@ class DesktopScene:
         if photo is not None and (photo.width(), photo.height()) == (width, height):
             photo.paste(image)
         else:
-            # One PhotoImage is reused for every frame of a size: paste() is 2x cheaper than a new image.
             photo = self._gpu_photo = ImageTk.PhotoImage(image, master=self.canvas)
             self.canvas.itemconfigure(self._background, image=photo)
             self.canvas.tag_lower(self._background)
         self._gpu_seq = seq
-        self._gpu_fast_until = time.monotonic() + 0.3
+        now = time.monotonic()
+        self._gpu_last_frame_at = now
+        if not self._gpu_animating():
+            self._gpu_fast_until = max(self._gpu_fast_until, now + 0.25)
         return True
 
     def _gpu_on_motion(self, event):
@@ -1320,12 +1468,13 @@ class DesktopScene:
         canvas.tag_lower(heading_shadow, heading)
         self._caption_shadows.append((heading_shadow, heading, "Маршруты VPN", fonts["section"][1] * 96 / 72 * scale))
         caption_px = fonts["caption"][1] * 96 / 72 * scale
-        for centre, caption in zip(layout["slot_button_centers"], ("Основной", "Дополнительный")):
-            shadow = canvas.create_image(centre, layout["slot_label_y"], anchor="center", state="hidden",
-                                         tags="desktop_chrome")
-            item = text(centre, layout["slot_label_y"], caption, "caption", colors["value"], "center")
-            canvas.tag_lower(shadow, item)
-            self._caption_shadows.append((shadow, item, caption, caption_px))
+        if not self.selector_mode:
+            for centre, caption in zip(layout["slot_button_centers"], ("Основной", "Дополнительный")):
+                shadow = canvas.create_image(centre, layout["slot_label_y"], anchor="center", state="hidden",
+                                             tags="desktop_chrome")
+                item = text(centre, layout["slot_label_y"], caption, "caption", colors["value"], "center")
+                canvas.tag_lower(shadow, item)
+                self._caption_shadows.append((shadow, item, caption, caption_px))
         # The caption is a switch: an almost transparent image over the chip takes the pointer (an empty rectangle
         # would only react on its outline).
         chip = (round(14 * scale), layout["header_y"] - round(23 * scale),
@@ -1347,6 +1496,7 @@ class UiLogPump:
         self.rows = queue.Queue()
         self.root = None
         self.after_id = None
+        self._idle_ticks = 0
 
     def put(self, row):
         self.rows.put(row)
@@ -1354,6 +1504,7 @@ class UiLogPump:
     def start(self, root, deliver):
         self.root = root
         self.deliver = deliver
+        self._idle_ticks = 0
         root.bind("<Destroy>", self._destroy, add="+")
         self.after_id = root.after(16, self._drain)
 
@@ -1365,8 +1516,12 @@ class UiLogPump:
             except queue.Empty:
                 break
         if batch:
+            self._idle_ticks = 0
             self.deliver(batch)
-        self.after_id = self.root.after(16, self._drain)
+        else:
+            self._idle_ticks = min(self._idle_ticks + 1, 10)
+        delay = 16 if self._idle_ticks < 4 else 80
+        self.after_id = self.root.after(delay, self._drain)
 
     def _destroy(self, event):
         if event.widget is self.root:

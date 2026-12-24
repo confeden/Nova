@@ -27,6 +27,8 @@ import json
 import os
 import time
 
+import nova_native
+
 __all__ = [
     "OK_TTL_SEC", "BAD_TTL_SEC", "CONFIRM_GAP_SEC", "RETRY_BAD_GAP_SEC", "MAX_ENTRIES", "MAX_PAC_HOSTS",
     "DEFER_SEC", "DIRECT_OK", "DIRECT_BAD", "UNKNOWN", "VerdictStore", "candidate_hosts", "host_key",
@@ -74,26 +76,17 @@ DISCORD_PROBE_HOSTS = (
 
 def unsafe_direct_domains(domains, bad_hosts):
     """Domains a bad verdict reaches: PAC matches by suffix, so `discordapp.com` is as bad as its failing `cdn.`."""
-    bad = [host_key(item) for item in (bad_hosts or ())]
-    out = set()
-    for domain in domains or ():
-        key = host_key(domain)
-        if key and any(b == key or b.endswith("." + key) for b in bad if b):
-            out.add(key)
-    return out
+    return set(nova_native.call("verdict_unsafe_direct_domains", {
+        "domains": list(domains or ()),
+        "bad_hosts": list(bad_hosts or ()),
+    }))
 
 
 def candidate_hosts(*lists):
     """Hosts worth probing, in priority order and without duplicates: every list in the order given."""
-    seen = set()
-    out = []
-    for items in lists:
-        for item in items or ():
-            key = host_key(item)
-            if key and key not in seen:
-                seen.add(key)
-                out.append(key)
-    return out
+    return list(nova_native.call("verdict_candidate_hosts", {
+        "lists": [list(items or ()) for items in lists],
+    }))
 
 
 class VerdictStore(object):

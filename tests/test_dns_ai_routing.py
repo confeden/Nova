@@ -178,3 +178,10 @@ def test_native_tcp_owner_lookup_matches_real_connection(family, host):
             parsed = {"src_ip": host, "src_port": client.getsockname()[1],
                       "dst_ip": host, "dst_port": listener.getsockname()[1]}
             assert wr._tcp_owner_pid(parsed) == os.getpid()
+
+
+def test_nova_native_sanitizes_non_finite_floats():
+    import nova_native
+    assert nova_native._sanitize_json({"a": float("nan"), "b": [float("inf"), 1.5], "c": (float("-inf"), "ok")}) == {
+        "a": None, "b": [None, 1.5], "c": (None, "ok")
+    }

@@ -96,13 +96,8 @@ TARGET_COUNT = 50
 # stops handshaking is worse than one extra run (Android CERT_RENEW_MARGIN_MS).
 CERT_RENEW_MARGIN_S = 30 * 24 * 3600
 
-# The ports Proton nodes accept WireGuard on. Do not add 123/500: nodes do not listen there,
-# and every such entry is a wasted attempt at the price of a full handshake timeout (S50).
-# Ordered by the pass rate measured on this machine through wireproxy-awg on 2026-09-13
-# (passed/tried): 443 3/4, 1194 2/2, 88 3/3, 5060 2/2, 1224 1/1, 80 1/2, 4569 untested,
-# 51820 0/3 (handshake completes, no data), 4500 0/1. Ports go round-robin by set index, so the
-# head of the set -- the profiles tried first -- gets the ports that actually carried traffic.
-PORTS = (443, 1194, 88, 5060, 1224, 80, 4569, 51820, 4500)
+DEFAULT_PORT = 51820
+PORTS = (DEFAULT_PORT, 443, 1194, 88, 5060, 1224, 80, 4569, 4500, 500, 123)
 
 # Reuse without touching the network (Android ProtonProfileStore LIVE_NODES_REFRESH_MS /
 # NODES_REFRESH_MS): every run opens a new anonymous Proton account and gets a session-bound
@@ -123,7 +118,36 @@ INTERFACE_ADDRESS = "10.2.0.2/32"
 INTERFACE_DNS = "10.2.0.1"
 INTERFACE_MTU = 1420
 ALLOWED_IPS = "0.0.0.0/0"
-PERSISTENT_KEEPALIVE = 25
+
+# Default AWG 2.0 packet from the Proton generation site's .conf template.
+DEFAULT_I1 = (
+    "<b 0xce000000010897a297ecc34cd6dd000044d0ec2e2e1ea2991f467ace4222129b5a098823784694b4897b9986ae0b728"
+    "0135fa85e196d9ad980b150122129ce2a9379531b0fd3e871ca5fdb883c369832f730e272d7b8b74f393f9f0fa43f11e510e"
+    "cb2219a52984410c204cf875585340c62238e14ad04dff382f2c200e0ee22fe743b9c6b8b043121c5710ec289f471c91ee41"
+    "4fca8b8be8419ae8ce7ffc53837f6ade262891895f3f4cecd31bc93ac5599e18e4f01b472362b8056c3172b513051f8322d1"
+    "062997ef4a383b01706598d08d48c221d30e74c7ce000cdad36b706b1bf9b0607c32ec4b3203a4ee21ab64df336212b97582"
+    "80803fcab14933b0e7ee1e04a7becce3e2633f4852585c567894a5f9efe9706a151b615856647e8b7dba69ab357b3982f554"
+    "549bef9256111b2d67afde0b496f16962d4957ff654232aa9e845b61463908309cfd9de0a6abf5f425f577d7e5f6440652aa"
+    "8da5f73588e82e9470f3b21b27b28c649506ae1a7f5f15b876f56abc4615f49911549b9bb39dd804fde182bd2dcec0c33bad"
+    "9b138ca07d4a4a1650a2c2686acea05727e2a78962a840ae428f55627516e73c83dd8893b02358e81b524b4d99fda6df52b3"
+    "a8d7a5291326e7ac9d773c5b43b8444554ef5aea104a738ed650aa979674bbed38da58ac29d87c29d387d80b526065baeb07"
+    "3ce65f075ccb56e47533aef357dceaa8293a523c5f6f790be90e4731123d3c6152a70576e90b4ab5bc5ead01576c68ab633f"
+    "f7d36dcde2a0b2c68897e1acfc4d6483aaaeb635dd63c96b2b6a7a2bfe042f6aed82e5363aa850aace12ee3b1a93f30d8ab9"
+    "537df483152a5527faca21efc9981b304f11fc95336f5b9637b174c5a0659e2b22e159a9fed4b8e93047371175b1d6d9cc8a"
+    "b745f3b2281537d1c75fb9451871864efa5d184c38c185fd203de206751b92620f7c369e031d2041e152040920ac2c5ab534"
+    "0bfc9d0561176abf10a147287ea90758575ac6a9f5ac9f390d0d5b23ee12af583383d994e22c0cf42383834bcd3ada1b3825"
+    "a0664d8f3fb678261d57601ddf94a8a68a7c273a18c08aa99c7ad8c6c42eab67718843597ec9930457359dfdfbce024afc2d"
+    "cf9348579a57d8d3490b2fa99f278f1c37d87dad9b221acd575192ffae1784f8e60ec7cee4068b6b988f0433d96d6a1b1865"
+    "f4e155e9fe020279f434f3bf1bd117b717b92f6cd1cc9bea7d45978bcc3f24bda631a36910110a6ec06da35f8966c9279d13"
+    "0347594f13e9e07514fa370754d1424c0a1545c5070ef9fb2acd14233e8a50bfc5978b5bdf8bc1714731f798d21e2004117c"
+    "61f2989dd44f0cf027b27d4019e81ed4b5c31db347c4a3a4d85048d7093cf16753d7b0d15e078f5c7a5205dc2f87e330a1f7"
+    "16738dce1c6180e9d02869b5546f1c4d2748f8c90d9693cba4e0079297d22fd61402dea32ff0eb69ebd65a5d0b687d87e3a8"
+    "b2c42b648aa723c7c7daf37abcc4bb85caea2ee8f55bec20e913b3324ab8f5c3304f820d42ad1b9f2ffc1a3af9927136b441"
+    "9e1e579ab4c2ae3c776d293d397d575df181e6cae0a4ada5d67ecea171cca3288d57c7bbdaee3befe745fb7d634f70386d87"
+    "3b90c4d6c6596bb65af68f9e5121e67ebf0d89d3c909ceedfb32ce9575a7758ff080724e1ab5d5f43074ecb53a479af21ed0"
+    "3d7b6899c36631c0166f9d47e5e1d4528a5d3d3f744029c4b1c190cbfbad06f5f83f7ad0429fa9a2719c56ffe3783460e166"
+    "de2d8>"
+)
 
 # Junk bounds shared with the WARP generator (and-warpgen.md §2.2). Proton nodes are stock
 # WireGuard and drop the junk datagrams, so only Jc/Jmin/Jmax vary; S1-S4 and H1-H4 stay at
@@ -524,12 +548,12 @@ def order_nodes(nodes, liveness=None):
 
 
 def plan_profiles(nodes, count=TARGET_COUNT, *, taken=(), liveness=None):
-    """Nodes -> [{"node", "port", "filename"}]: at most `count`, ports round-robin by index.
+    """Nodes -> [{"node", "port", "filename"}]: at most `count`, using the default port.
 
     One profile per node: file names come from the node name, so a second port on the same
     node would need a name the layout does not have. A node whose file name is in `taken`
     (case-insensitive; a file in the folder that this install did not write) is skipped and the
-    next node fills its place, so a user's file is never overwritten and ports stay dense.
+    next node fills its place, so a user's file is never overwritten.
     `liveness` is passed to `order_nodes`: live nodes are the first to get a place.
     """
     limit = max(0, int(count))
@@ -543,7 +567,7 @@ def plan_profiles(nodes, count=TARGET_COUNT, *, taken=(), liveness=None):
             continue
         plan.append({
             "node": node,
-            "port": PORTS[len(plan) % len(PORTS)],
+            "port": DEFAULT_PORT,
             "filename": filename,
         })
     return plan
@@ -558,7 +582,7 @@ def _endpoint(host, port):
     return f"{host}:{int(port)}"
 
 
-def build_proton_conf(private_key, node, port, junk, i1=""):
+def build_proton_conf(private_key, node, port=DEFAULT_PORT, junk=None, i1=DEFAULT_I1):
     """The `.conf` text of one Proton profile (DESIGN §7), newline-terminated.
 
     `I1` is emitted only when it is a well-formed `<b 0x…>` literal: an empty or garbage I1
@@ -566,6 +590,7 @@ def build_proton_conf(private_key, node, port, junk, i1=""):
     """
     name = _CONTROL_CHARS.sub(" ", str(node.get("name") or "PROTON")).strip()
     city = _CONTROL_CHARS.sub(" ", str(node.get("city") or "")).strip()
+    junk = {"jc": 3, "jmin": 1, "jmax": 3} if junk is None else junk
     lines = [
         "[Interface]",
         f"PrivateKey = {private_key}",
@@ -592,9 +617,8 @@ def build_proton_conf(private_key, node, port, junk, i1=""):
         "[Peer]",
         f"# {name} ({city})" if city else f"# {name}",
         f"PublicKey = {node['peer_public_key']}",
-        f"AllowedIPs = {ALLOWED_IPS}",
         f"Endpoint = {_endpoint(node['entry_ip'], port)}",
-        f"PersistentKeepalive = {PERSISTENT_KEEPALIVE}",
+        f"AllowedIPs = {ALLOWED_IPS}",
     ])
     return "\n".join(lines) + "\n"
 
@@ -1481,40 +1505,6 @@ def _format_date(epoch_s):
         return str(epoch_s)
 
 
-def _make_i1_factory(log, rng):
-    """Per-profile QUIC Initial builder. Blank on any trouble -- never a stub (N6)."""
-    state = {"warned": False, "module": None, "offset": rng.randrange(1 << 16)}
-
-    def warn(message):
-        if not state["warned"]:
-            state["warned"] = True
-            log(message)
-
-    def build(index):
-        if state["module"] is None:
-            try:
-                import nova_quic_initial
-            except Exception as exc:  # missing or broken module: profiles still work without I1
-                warn(f"{LOG_PREFIX} модуль I1 недоступен ({type(exc).__name__}) — профили без маски QUIC")
-                state["module"] = False
-                return ""
-            state["module"] = nova_quic_initial
-        if state["module"] is False:
-            return ""
-        try:
-            sni = state["module"].pick_sni(state["offset"] + index)
-            value = str(state["module"].build_i1(sni) or "").strip()
-        except Exception as exc:
-            warn(f"{LOG_PREFIX} I1 не собрался ({type(exc).__name__}) — такие профили без маски QUIC")
-            return ""
-        if value and not _I1_LITERAL.match(value):
-            warn(f"{LOG_PREFIX} I1 в неожиданном формате — такие профили без маски QUIC")
-            return ""
-        return value
-
-    return build
-
-
 def _base_summary(group_dir):
     return {
         "ok": False,
@@ -1964,13 +1954,10 @@ def _issue(base_dir, group_dir, summary, emit, scrub, proxies, count, force, pro
         if blocked:
             emit(f"{LOG_PREFIX} узлов пропущено: {blocked} — файл с таким именем уже лежит в папке "
                  "и записан не этой установкой")
-        make_i1 = _make_i1_factory(emit, rng)
-        files = []
-        for index, item in enumerate(plan):
-            text = build_proton_conf(
-                keys["wg_private"], item["node"], item["port"], random_junk(rng), make_i1(index)
-            )
-            files.append((item["filename"], text))
+        files = [
+            (item["filename"], build_proton_conf(keys["wg_private"], item["node"], item["port"]))
+            for item in plan
+        ]
         if not files:
             fail("из списка серверов не собралось ни одного профиля")
             return

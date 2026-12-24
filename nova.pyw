@@ -316,6 +316,7 @@ from nova_strategy_panel import control_domains as strategy_control_domains
 import nova_general_scope
 from nova_relay_env import relay_env_from_settings
 from nova_socks_probe import probe_socks5_payload
+import nova_native
 import nova_profiles
 import nova_tk_clipboard
 import nova_warp_generator
@@ -626,6 +627,7 @@ try:
     import nova_profiles_ui
     import nova_appearance
     import nova_desktop_ui
+    import nova_vpn_selector_ui
     import nova_stall_monitor
 except ImportError as e:
     ctypes.windll.user32.MessageBoxW(0, f"Critical Error: Failed to load Tkinter.\n\n{e}", "Nova Boot Error", 0x10)
@@ -1745,6 +1747,9 @@ try:
             self.active_profile_id = ""
             self.active_profile_identity = ""
             self.active_profile_protocol = ""
+            self.active_profile_subscription = ""
+            self.active_opera_region = ""
+            self.active_tor_entry = ""
             self.last_plan_reason = ""
             self._selection_restart_lock = threading.Lock()
             self._selection_restart_pending = False
@@ -1891,10 +1896,15 @@ try:
             plan = []
             for attempt in raw_plan:
                 profile = attempt.get("profile")
-                plan.append({
+                entry = {
                     "backend": attempt.get("backend"),
                     "profile": self._adapt_profile_record(profile) if isinstance(profile, dict) else None,
-                })
+                }
+                if "region" in attempt:
+                    entry["region"] = attempt["region"]
+                if "entry" in attempt:
+                    entry["entry"] = attempt["entry"]
+                plan.append(entry)
             self.last_plan_reason = str(effective.get("reason") or "")
             return plan, effective
 
@@ -2362,7 +2372,7 @@ try:
             if not profile_path or not os.path.exists(profile_path):
                 return "", False
 
-            parsed = self._parse_awg_source_profile(profile_path)
+            parsed = nova_profiles.proton_awg_runtime_profile(profile, self._parse_awg_source_profile(profile_path))
             iface = parsed.get("interface") or {}
             peer = parsed.get("peer") or {}
 
@@ -2372,9 +2382,14 @@ try:
             endpoint = str(peer.get("endpoint", "") or "").strip()
             allowed_ips = str(peer.get("allowedips", "0.0.0.0/0, ::/0") or "0.0.0.0/0, ::/0").strip()
             dns_value = str(iface.get("dns", "1.1.1.1, 1.0.0.1") or "1.1.1.1, 1.0.0.1").strip()
+            if str(profile.get("group") or "") == nova_profiles.GROUP_PROTON:
+                addresses_raw = nova_profiles.strip_ipv6_csv(addresses_raw)
+                dns_value = nova_profiles.strip_ipv6_csv(dns_value)
+                allowed_ips = nova_profiles.strip_ipv6_csv(allowed_ips)
             mtu_value = str(iface.get("mtu", "1280") or "1280").strip()
             preshared_key = str(peer.get("presharedkey", "") or "").strip()
-            keepalive = str(peer.get("persistentkeepalive", "25") or "25").strip()
+            keepalive_default = "" if nova_profiles.is_generated_proton(profile) else "25"
+            keepalive = str(peer.get("persistentkeepalive", keepalive_default) or keepalive_default).strip()
 
             using_personal_identity = False
             if allow_personal_identity and self._is_awg_cloudflare_profile(profile, parsed=parsed):
@@ -2547,7 +2562,7 @@ try:
                         return True
                 except:
                     return True
-                time.sleep(0.15)
+                time.sleep(0.03)
             return False
 
         def _stop_awg_proxy_process(self, reset_backend=True, force_orphans=False):
@@ -2640,7 +2655,25 @@ try:
             self.vless_process = None
             self.vless_log_handle = None
             if reset_backend:
-                if self.active_backend in self.USERSPACE_BACKENDS:
+                if getattr(self, "active_backend", "") == "opera":
+                    ctl = globals().get("secondary_vpn_controller")
+                    if not (ctl is not None and ctl.running and ctl.serving_kind() == nova_vpn_slots.SECONDARY_OPERA):
+                        opm = globals().get("opera_proxy_manager")
+                        if opm is not None:
+                            with contextlib.suppress(Exception):
+                                opm.stop()
+                elif getattr(self, "active_backend", "") == "tor":
+                    ctl = globals().get("secondary_vpn_controller")
+                    sec_tor = bool(ctl is not None and ctl.running and ctl.serving_kind() == nova_vpn_slots.SECONDARY_TOR)
+                    browser_tor = False
+                    with contextlib.suppress(Exception):
+                        browser_tor = get_routing_group_mode("browser") == "tor"
+                    if not sec_tor and not browser_tor:
+                        tm = get_tor_manager(create=False)
+                        if tm is not None:
+                            with contextlib.suppress(Exception):
+                                tm.stop(wait=False)
+                if self.active_backend in self.USERSPACE_BACKENDS or self.active_backend in ("opera", "tor"):
                     self.active_backend = "cloudflare"
                 self.awg_active_profile_name = ""
                 self.masque_active_profile_name = ""
@@ -2648,6 +2681,9 @@ try:
                 self.active_profile_id = ""
                 self.active_profile_identity = ""
                 self.active_profile_protocol = ""
+                self.active_profile_subscription = ""
+                self.active_opera_region = ""
+                self.active_tor_entry = ""
                 self.awg_runtime_config_path = ""
                 # The rendered Xray configuration carries the node's user id, so it is deleted with
                 # the tunnel rather than left in profiles/.runtime until the next start of the same
@@ -2719,15 +2755,19 @@ try:
             except:
                 return False
 
-            budget = max(4.0, float(timeout or 0.0))
-            if getattr(self, "active_backend", "") == "masque":
+            raw_timeout = float(timeout or 0.0)
+            backend = getattr(self, "active_backend", "")
+            budget = max(4.0, raw_timeout)
+            if not confirm and 0.0 < raw_timeout < 4.0 and backend not in ("masque", "vless"):
+                budget = max(1.2, raw_timeout)
+            if backend == "masque":
                 # A new TCP flow through the MASQUE netstack needs 0.2-6 s to complete its handshake
                 # (measured 2026-09-13 on a standalone helper with Nova not running, h2 and h3 alike;
                 # the first byte then comes in ~0.1 s). A 4 s probe fails there about as often as it
                 # passes: the likely cause of P19's 150 s of «проба не прошла» and of false «трафик
                 # умер» on a working MASQUE tunnel.
                 budget = max(budget, self.MASQUE_PROBE_BUDGET_SEC)
-            elif getattr(self, "active_backend", "") == "vless":
+            elif backend == "vless":
                 # Imported servers can carry HTTPS while rejecting Cloudflare or literal-IP HTTP.
                 # Use the startup probe here too, including the final check before recovery, so
                 # Cloudflare reachability cannot tear down an otherwise working profile.
@@ -2869,15 +2909,18 @@ try:
 
                 self._stop_awg_proxy_process(reset_backend=False)
 
-                try:
-                    self.run_warp_cli("disconnect", timeout=4)
-                except:
-                    pass
-                try:
-                    self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                except:
-                    pass
-                time.sleep(0.5)
+                if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
+                    try:
+                        self.run_warp_cli("disconnect", timeout=4)
+                    except:
+                        pass
+                    try:
+                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                    except:
+                        pass
+                    self._warp_service_stopped_once = True
+                if self.is_port_open(self.port):
+                    self._wait_local_port_closed(self.port, timeout=0.5)
 
                 # Whatever the stop above left behind is only ours to adopt if it is serving this
                 # very profile. `reset_backend=False` keeps the name, so the comparison is possible;
@@ -2910,75 +2953,97 @@ try:
                         self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
                         return False
 
-                if str(profile.get("group") or "") == nova_profiles.GROUP_PROTON:
-                    # After the previous helper is gone: a handshake beside a live tunnel on this key
-                    # would take the key over from it.
-                    verdict = self._preprobe_proton_profile(profile)
-                    if not verdict.get("ok"):
-                        self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
-                        return False
-                    if verdict.get("source_port"):
-                        profile["listen_port"] = int(verdict["source_port"])
-                        cfg_path = self._write_awg_runtime_config(
-                            profile,
-                            allow_personal_identity=allow_personal_identity,
-                        ) or cfg_path
-
-                os.makedirs(self.temp_dir, exist_ok=True)
-                self.awg_log_handle = open(self.awg_log_path, "w", encoding="utf-8", errors="ignore")
-                cmd = [
-                    self.wireproxy_awg_path,
-                    "-c", cfg_path,
-                ]
-                try:
-                    cmd_dump_path = os.path.join(get_base_dir(), "temp", "awg_last_command.txt")
-                    with open(cmd_dump_path, "w", encoding="utf-8") as dump_f:
-                        # Установка в профиль пользователя даёт здесь его имя
-                        # внутри пути; строка нужна для диагностики, имя — нет.
-                        dump_f.write(redact_user_paths_in_text(subprocess.list2cmdline(cmd)))
-                except:
-                    pass
-
-                self.awg_process = subprocess.Popen(
-                    cmd,
-                    cwd=get_base_dir(),
-                    stdout=self.awg_log_handle,
-                    stderr=self.awg_log_handle,
-                    stdin=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                self.awg_active_profile_name = str(profile.get("name", "") or "").strip()
-                self.active_backend = "awg"
-                self.last_bootstrap_transport = "awg_proxy"
-                if profile.get("using_personal_identity"):
-                    self.log_func(f"[RU] [Diag] AWG использует личный Cloudflare профиль поверх {self.awg_active_profile_name}.")
+                is_proton = str(profile.get("group") or "") == nova_profiles.GROUP_PROTON
+                if is_proton and profile.get("proton_port_auto"):
+                    first_port = int(profile.get("proton_port") or nova_proton.DEFAULT_PORT)
+                    port_candidates = [first_port] + [p for p in (443, 88, 1194) if p != first_port]
                 else:
-                    self.log_func(f"[RU] [Diag] AWG использует встроенные ключи профиля {self.awg_active_profile_name}.")
+                    port_candidates = [profile.get("proton_port")]
 
-                # Personal Cloudflare identity is worth trying first, but it must
-                # fail fast enough to not hold Telegram bootstrap hostage when the
-                # profile's built-in keys would connect immediately afterwards.
-                using_personal_identity = bool(profile.get("using_personal_identity"))
-                startup_deadline_sec = 2.0 if using_personal_identity and allow_personal_identity else 10.0
-                deadline = time.time() + startup_deadline_sec
-                while time.time() < deadline:
+                for attempt_idx, candidate_port in enumerate(port_candidates):
                     if is_closing:
                         break
-                    if self.awg_process and self.awg_process.poll() is not None:
-                        break
-                    if self._test_awg_backend_ready(self.port, timeout=0.5):
-                        if using_personal_identity:
-                            self._awg_personal_fail_streak = 0
-                        self.is_connected = True
-                        self.mark_bootstrap(True)
-                        self._remember_successful_awg_profile(self.awg_active_profile_name)
-                        return True
-                    time.sleep(0.5)
+                    if is_proton and candidate_port:
+                        profile["proton_port"] = int(candidate_port)
+                        profile.pop("listen_port", None)
+                        if attempt_idx > 0:
+                            self.log_func(f"[RU] [AWG] {profile.get('name', 'proton')}: порт {port_candidates[attempt_idx - 1]} не ответил — пробуем порт {candidate_port}.")
+                            cfg_path = self._write_awg_runtime_config(
+                                profile,
+                                allow_personal_identity=allow_personal_identity,
+                            ) or cfg_path
 
-                if IS_DEBUG_MODE:
-                    for line in self._read_awg_log_tail(lines=5):
-                        if line:
-                            self.log_func(f"[RU] [AWG] {line}")
+                    if is_proton:
+                        # After the previous helper is gone: a handshake beside a live tunnel on this key
+                        # would take the key over from it.
+                        verdict = self._preprobe_proton_profile(profile)
+                        if not verdict.get("ok"):
+                            self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
+                            continue
+                        if verdict.get("source_port"):
+                            profile["listen_port"] = int(verdict["source_port"])
+                            cfg_path = self._write_awg_runtime_config(
+                                profile,
+                                allow_personal_identity=allow_personal_identity,
+                            ) or cfg_path
+
+                    os.makedirs(self.temp_dir, exist_ok=True)
+                    self.awg_log_handle = open(self.awg_log_path, "w", encoding="utf-8", errors="ignore")
+                    cmd = [
+                        self.wireproxy_awg_path,
+                        "-c", cfg_path,
+                    ]
+                    try:
+                        cmd_dump_path = os.path.join(get_base_dir(), "temp", "awg_last_command.txt")
+                        with open(cmd_dump_path, "w", encoding="utf-8") as dump_f:
+                            # Установка в профиль пользователя даёт здесь его имя
+                            # внутри пути; строка нужна для диагностики, имя — нет.
+                            dump_f.write(redact_user_paths_in_text(subprocess.list2cmdline(cmd)))
+                    except:
+                        pass
+
+                    self.awg_process = subprocess.Popen(
+                        cmd,
+                        cwd=get_base_dir(),
+                        stdout=self.awg_log_handle,
+                        stderr=self.awg_log_handle,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    self.awg_active_profile_name = str(profile.get("name", "") or "").strip()
+                    self.active_backend = "awg"
+                    self.last_bootstrap_transport = "awg_proxy"
+                    if profile.get("using_personal_identity"):
+                        self.log_func(f"[RU] [Diag] AWG использует личный Cloudflare профиль поверх {self.awg_active_profile_name}.")
+                    else:
+                        self.log_func(f"[RU] [Diag] AWG использует встроенные ключи профиля {self.awg_active_profile_name}.")
+
+                    # Personal Cloudflare identity is worth trying first, but it must
+                    # fail fast enough to not hold Telegram bootstrap hostage when the
+                    # profile's built-in keys would connect immediately afterwards.
+                    using_personal_identity = bool(profile.get("using_personal_identity"))
+                    startup_deadline_sec = 2.0 if using_personal_identity and allow_personal_identity else 10.0
+                    deadline = time.time() + startup_deadline_sec
+                    while time.time() < deadline:
+                        if is_closing:
+                            break
+                        if self.awg_process and self.awg_process.poll() is not None:
+                            break
+                        if self._test_awg_backend_ready(self.port, timeout=1.2):
+                            if using_personal_identity:
+                                self._awg_personal_fail_streak = 0
+                            self.is_connected = True
+                            self.mark_bootstrap(True)
+                            self._remember_successful_awg_profile(self.awg_active_profile_name)
+                            return True
+                        time.sleep(0.05 if not self.is_port_open(self.port) else 0.15)
+
+                    if IS_DEBUG_MODE:
+                        for line in self._read_awg_log_tail(lines=5):
+                            if line:
+                                self.log_func(f"[RU] [AWG] {line}")
+                    if attempt_idx + 1 < len(port_candidates) and not is_closing:
+                        self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
             except Exception as e:
                 if IS_DEBUG_MODE:
                     self.log_func(f"[RU] [AWG] Ошибка запуска профиля {profile.get('name', 'awg')}: {e}")
@@ -3003,6 +3068,10 @@ try:
                 text = f"профиль «{effective.get('profile_id') or ''}»"
             elif mode == nova_profiles.MODE_GROUP:
                 text = f"группа «{effective.get('group') or ''}»"
+            elif mode == nova_profiles.MODE_OPERA:
+                text = f"Opera {effective.get('region') or 'EU'}"
+            elif mode == nova_profiles.MODE_TOR:
+                text = f"Tor ({effective.get('entry') or 'auto'})"
             else:
                 text = "Авто"
             reason = str(effective.get("reason") or "").strip()
@@ -3068,6 +3137,9 @@ try:
                 self.active_profile_id = profile_id
                 self.active_profile_identity = str(profile.get("identity") or "")
                 self.active_profile_protocol = nova_proxy.protocol_of(profile)
+                self.active_profile_subscription = str(profile.get("subscription") or "")
+                self.active_opera_region = ""
+                self.active_tor_entry = ""
             interrupted = is_closing or (
                 abort_generation is not None and self._selection_generation != abort_generation
             )
@@ -3151,6 +3223,85 @@ try:
             except Exception:
                 return frozenset()
 
+        def _start_opera_primary_backend(self, region="EU", abort_generation=None):
+            norm_region = nova_vpn_slots.normalize_opera_region(region)
+            ctl = get_secondary_vpn_controller(create=False)
+            if ctl is not None:
+                with contextlib.suppress(Exception):
+                    ctl.yield_transport("opera")
+            opm = globals().get("opera_proxy_manager")
+            if opm is None:
+                return False
+            try:
+                country = _opera_region_to_country(norm_region)
+                restart = str(getattr(opm, "country", "") or "").upper() != country or not is_local_port_open(1371)
+                opm.configure_country(country)
+                with contextlib.suppress(Exception):
+                    opm.failover.set_allow_alternate(False)
+                if restart:
+                    with contextlib.suppress(Exception):
+                        opm.stop()
+                    opm.start()
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline:
+                    if is_closing or (abort_generation is not None and self._selection_generation != abort_generation):
+                        return False
+                    if is_local_port_open(1371) and opm._is_http_proxy_alive(timeout=1.5):
+                        self.active_backend = "opera"
+                        self.active_profile_id = ""
+                        self.active_profile_identity = ""
+                        self.active_profile_protocol = ""
+                        self.active_profile_subscription = ""
+                        self.active_opera_region = norm_region
+                        self.active_tor_entry = ""
+                        self.is_connected = True
+                        self.log_func(f"[VPN] Основной VPN подключён через Opera ({norm_region}).")
+                        return True
+                    time.sleep(0.08)
+            except Exception as e:
+                self.log_func(f"[VPN] Основной VPN (Opera {norm_region}) не запустился: {e}")
+            return False
+
+        def _start_tor_primary_backend(self, entry="auto", abort_generation=None):
+            norm_entry = nova_vpn_slots.normalize_tor_entry(entry)
+            ctl = get_secondary_vpn_controller(create=False)
+            if ctl is not None:
+                with contextlib.suppress(Exception):
+                    ctl.yield_transport("tor")
+            tm = get_tor_manager()
+            if tm is None:
+                return False
+            try:
+                cur = {}
+                with contextlib.suppress(Exception):
+                    cur = tm.status()
+                if cur.get("state") not in ("starting", "ready") or cur.get("entry") != norm_entry:
+                    tm.start(norm_entry)
+                deadline = time.monotonic() + 45.0
+                while time.monotonic() < deadline:
+                    if is_closing or (abort_generation is not None and self._selection_generation != abort_generation):
+                        return False
+                    if tor_route_ready():
+                        self.active_backend = "tor"
+                        self.active_profile_id = ""
+                        self.active_profile_identity = ""
+                        self.active_profile_protocol = ""
+                        self.active_profile_subscription = ""
+                        self.active_opera_region = ""
+                        self.active_tor_entry = norm_entry
+                        self.is_connected = True
+                        self.log_func(f"[VPN] Основной VPN подключён через Tor ({norm_entry}).")
+                        return True
+                    st = ""
+                    with contextlib.suppress(Exception):
+                        st = str(tm.status().get("state") or "")
+                    if st == "failed":
+                        break
+                    time.sleep(0.1)
+            except Exception as e:
+                self.log_func(f"[VPN] Основной VPN (Tor {norm_entry}) не запустился: {e}")
+            return False
+
         def _try_start_profile_plan(self, my_run_id, prepared=None, skip_ids=()):
             """Walk the attempt plan of the persisted selection.
 
@@ -3173,7 +3324,12 @@ try:
                     prepared = ([], {"mode": nova_profiles.MODE_AUTO, "group": "", "profile_id": "", "reason": ""})
             plan, effective = prepared
             mode = str(effective.get("mode") or nova_profiles.MODE_AUTO)
-            explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
+            explicit = mode in (
+                nova_profiles.MODE_GROUP,
+                nova_profiles.MODE_PROFILE,
+                nova_profiles.MODE_OPERA,
+                nova_profiles.MODE_TOR,
+            )
 
             def _interrupted():
                 return is_closing or SERVICE_RUN_ID != my_run_id or self._selection_generation != generation
@@ -3188,7 +3344,7 @@ try:
                         if not (isinstance(a.get("profile"), dict)
                                 and str(a["profile"].get("id") or "") in skip_ids)]
             profile_attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
-            if explicit and not profile_attempts:
+            if explicit and mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE) and not profile_attempts:
                 group = str(effective.get("group") or "")
                 if mode == nova_profiles.MODE_PROFILE:
                     reason = str(effective.get("reason") or "") or nova_profiles.REASON_PROFILE_INVALID
@@ -3224,7 +3380,7 @@ try:
                     explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
                     group = str(effective.get("group") or group)
                     profile_attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
-                if explicit and not profile_attempts:
+                if explicit and mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE) and not profile_attempts:
                     self.log_func(
                         f"[Profiles] В группе «{group}» нет профилей. "
                         "Подключение к другим группам не выполняется — выбор сделан явно."
@@ -3238,7 +3394,11 @@ try:
             if _interrupted():
                 return _interrupted_outcome()
             self.log_func(f"[Profiles] Режим: {self._describe_plan_mode(effective)}; попыток: {len(profile_attempts)}")
-            target = str(effective.get("profile_id") or "") if mode == nova_profiles.MODE_PROFILE else str(effective.get("group") or "")
+            target = (
+                self._describe_plan_mode(effective)
+                if mode in (nova_profiles.MODE_OPERA, nova_profiles.MODE_TOR)
+                else (str(effective.get("profile_id") or "") if mode == nova_profiles.MODE_PROFILE else str(effective.get("group") or ""))
+            )
 
             masque_total = sum(1 for a in profile_attempts if a.get("backend") == nova_profiles.BACKEND_MASQUE)
             vless_total = sum(1 for a in profile_attempts if a.get("backend") == nova_profiles.BACKEND_VLESS)
@@ -3295,6 +3455,20 @@ try:
                     self.log_func(f"[Profiles] Авто: Nova list — живых узлов {len(found)}, начинаем с самого быстрого.")
                     queue[position:position] = found
                     vless_total += len(found)
+                    continue
+                if backend == nova_profiles.BACKEND_OPERA:
+                    region = attempt.get("region") or "EU"
+                    self.log_func(f"[Profiles] Основной VPN: пробуем Opera {region}…")
+                    if self._start_opera_primary_backend(region, abort_generation=generation):
+                        return "connected"
+                    time.sleep(0.3)
+                    continue
+                if backend == nova_profiles.BACKEND_TOR:
+                    entry = attempt.get("entry") or "auto"
+                    self.log_func(f"[Profiles] Основной VPN: пробуем Tor ({entry})…")
+                    if self._start_tor_primary_backend(entry, abort_generation=generation):
+                        return "connected"
+                    time.sleep(0.3)
                     continue
                 profile = attempt.get("profile")
                 if not isinstance(profile, dict):
@@ -3400,7 +3574,12 @@ try:
             except Exception:
                 plan, effective = [], {"mode": nova_profiles.MODE_AUTO}
             mode = str(effective.get("mode") or nova_profiles.MODE_AUTO)
-            explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
+            explicit = mode in (
+                nova_profiles.MODE_GROUP,
+                nova_profiles.MODE_PROFILE,
+                nova_profiles.MODE_OPERA,
+                nova_profiles.MODE_TOR,
+            )
             profile_attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
             pinned_record = profile_attempts[0]["profile"] if profile_attempts else None
             if (mode == nova_profiles.MODE_PROFILE and isinstance(pinned_record, dict)
@@ -3422,6 +3601,20 @@ try:
                     group_attempts = []
                 candidates = nova_profiles.build_recovery_plan(
                     group_attempts or plan, current_id, budget=self.AWG_RECOVERY_PROFILE_BUDGET)
+            elif mode == nova_profiles.MODE_OPERA:
+                if self._start_opera_primary_backend(effective.get("region") or "EU", abort_generation=generation):
+                    self._awg_recovery_fail_streak = 0
+                    self._awg_recovery_block_until = 0.0
+                    self.last_recovery_outcome = "restored"
+                    return True
+                candidates = []
+            elif mode == nova_profiles.MODE_TOR:
+                if self._start_tor_primary_backend(effective.get("entry") or "auto", abort_generation=generation):
+                    self._awg_recovery_fail_streak = 0
+                    self._awg_recovery_block_until = 0.0
+                    self.last_recovery_outcome = "restored"
+                    return True
+                candidates = []
             elif mode == nova_profiles.MODE_PROFILE:
                 # A pinned profile is retried as itself, never rotated away from.
                 candidates = profile_attempts[:1]
@@ -3525,6 +3718,22 @@ try:
             try:
                 plan, effective = self._get_attempt_plan()
                 mode = str(effective.get("mode") or nova_profiles.MODE_AUTO)
+                if mode == nova_profiles.MODE_OPERA:
+                    regions = list(nova_vpn_slots.OPERA_REGIONS)
+                    cur_region = nova_vpn_slots.normalize_opera_region(
+                        getattr(self, "active_opera_region", "") or effective.get("region", "EU"))
+                    nxt = regions[(regions.index(cur_region) + 1) % len(regions)] if cur_region in regions else regions[0]
+                    nova_profiles.save_selection(
+                        get_base_dir(), nova_vpn_slots.selection_for_primary(nova_vpn_slots.PRIMARY_OPERA, region=nxt))
+                    self._primary_choice_cache = None
+                    self._is_recovering_now = False
+                    self.apply_selection_now(f"Opera {nxt}")
+                    return f"Opera {nxt}"
+                if mode == nova_profiles.MODE_TOR:
+                    cur_entry = str(effective.get("entry") or getattr(self, "active_tor_entry", "") or "auto")
+                    self._is_recovering_now = False
+                    self.apply_selection_now(f"Tor ({cur_entry})")
+                    return f"Tor ({cur_entry})"
                 explicit = mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE)
                 current_id = str(
                     getattr(self, "active_profile_id", "")
@@ -3557,8 +3766,8 @@ try:
                 if not ordered and mode in (nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE):
                     # The group is used up: go on to the first profile of the next group.
                     base = get_base_dir()
-                    ring = (nova_profiles.GROUP_CLOUDFLARE, nova_profiles.GROUP_MASQUE,
-                            nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CUSTOM)
+                    ring = (nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CLOUDFLARE,
+                            nova_profiles.GROUP_MASQUE, nova_profiles.GROUP_CUSTOM)
                     here = str(effective.get("group") or (attempts[0]["profile"].get("group") if attempts else ""))
                     here = nova_profiles.GROUP_CUSTOM if here == nova_profiles.GROUP_VLESS else here
                     valid = [r for r in nova_profiles.list_profiles(base) if r.get("valid")]
@@ -3735,7 +3944,7 @@ try:
                     sni = str(ready.get("sni") or "?")
                     self.log_func(f"[RU] [Diag] MASQUE профиль сработал: {profile_id} ({transport} {endpoint}, SNI {sni}).")
                     return True, None
-                time.sleep(0.5)
+                time.sleep(0.05 if ready is None else 0.2)
             self.log_func(
                 f"[RU] [MASQUE] Профиль {profile_id} не поднялся: нет готовности за {int(ready_timeout)} с."
             )
@@ -3824,15 +4033,18 @@ try:
                         os.remove(previous_config)
 
                 self._stop_awg_proxy_process(reset_backend=False)
-                try:
-                    self.run_warp_cli("disconnect", timeout=4)
-                except:
-                    pass
-                try:
-                    self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                except:
-                    pass
-                time.sleep(0.3)
+                if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
+                    try:
+                        self.run_warp_cli("disconnect", timeout=4)
+                    except:
+                        pass
+                    try:
+                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                    except:
+                        pass
+                    self._warp_service_stopped_once = True
+                if self.is_port_open(self.port):
+                    self._wait_local_port_closed(self.port, timeout=0.5)
 
                 if self.is_port_open(self.port):
                     self.log_func(f"[RU] [Profiles] Порт {self.port} занят. Очищаем старый экземпляр...")
@@ -3895,7 +4107,7 @@ try:
                         endpoint = str(profile.get("endpoint") or "?")
                         self.log_func(f"[RU] [Diag] Прокси-профиль сработал: {profile_id} ({endpoint}).")
                         return True
-                    time.sleep(0.4)
+                    time.sleep(0.05 if not self.is_port_open(self.port) else 0.15)
                 self.log_func(
                     f"[RU] [Profiles] Профиль {profile_id} не поднялся: трафик не пошёл за "
                     f"{int(ready_budget)} с."
@@ -3936,15 +4148,18 @@ try:
                     return True
 
                 self._stop_awg_proxy_process(reset_backend=False)
-                try:
-                    self.run_warp_cli("disconnect", timeout=4)
-                except:
-                    pass
-                try:
-                    self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                except:
-                    pass
-                time.sleep(0.5)
+                if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
+                    try:
+                        self.run_warp_cli("disconnect", timeout=4)
+                    except:
+                        pass
+                    try:
+                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                    except:
+                        pass
+                    self._warp_service_stopped_once = True
+                if self.is_port_open(self.port):
+                    self._wait_local_port_closed(self.port, timeout=0.5)
 
                 if self.is_port_open(self.port):
                     self.log_func(f"[RU] [MASQUE] Порт {self.port} занят. Очищаем старый экземпляр...")
@@ -4015,11 +4230,14 @@ try:
                         return False
                     self._is_recovering_now = True
                     try:
+                        was_warp_svc = getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False)
                         self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
-                        try:
-                            self.run_warp_cli("disconnect", timeout=4)
-                        except:
-                            pass
+                        if was_warp_svc:
+                            try:
+                                self.run_warp_cli("disconnect", timeout=4)
+                            except:
+                                pass
+                            self._warp_service_stopped_once = True
                         self._awg_recovery_block_until = 0.0
                         self._awg_recovery_fail_streak = 0
                         self.log_func(f"[Profiles] Переключение: {reason_txt}")
@@ -4066,7 +4284,8 @@ try:
             choice = self.get_primary_choice()
             return nova_vpn_slots.primary_indicator_label(
                 backend, profile_id, connected, choice.get("kind"),
-                protocol=getattr(self, "active_profile_protocol", ""))
+                protocol=getattr(self, "active_profile_protocol", ""),
+                region=getattr(self, "active_opera_region", "") or choice.get("region", ""))
 
         def _normalize_warp_port_specs(self, ports_raw):
             specs = []
@@ -4646,6 +4865,8 @@ try:
                 return False
 
         def _run_sc(self, *args, timeout=20):
+            if "start" in args:
+                self._warp_service_stopped_once = False
             try:
                 result = subprocess.run(
                     ["sc"] + list(args),
@@ -4891,6 +5112,7 @@ try:
 
         def start_service(self):
             """Start warp-svc.exe as a deterministic Windows service."""
+            self._warp_service_stopped_once = False
             try:
                 if not os.path.exists(self.warp_svc_path):
                     self.log_func(f"[RU] ОШИБКА: Бинарный файл {self.warp_svc_path} не найден!")
@@ -5051,6 +5273,8 @@ try:
 
         def run_warp_cli(self, *args, timeout=30):
             """Run warp-cli command and return result."""
+            if "connect" in args:
+                self._warp_service_stopped_once = False
             if not os.path.exists(self.warp_cli_path) or is_closing:
                 return None
                 
@@ -5103,6 +5327,29 @@ try:
         def get_status(self):
             """Get current WARP connection status."""
             backend = getattr(self, "active_backend", "")
+            if backend == "opera":
+                opm = globals().get("opera_proxy_manager")
+                region = getattr(self, "active_opera_region", "") or "EU"
+                ok = False
+                if opm is not None and is_local_port_open(1371):
+                    try:
+                        ok = bool(opm.is_tunnel_ready_cached(max_age=15.0) or opm._is_http_proxy_alive(timeout=1.5))
+                    except Exception:
+                        ok = False
+                self.is_connected = ok
+                return f"Connected (OPERA: {region})" if ok else "Disconnected (OPERA)"
+            if backend == "tor":
+                if tor_route_ready():
+                    self.is_connected = True
+                    return "Connected (TOR)"
+                tm = get_tor_manager(create=False)
+                st = ""
+                with contextlib.suppress(Exception):
+                    st = str(tm.status().get("state") or "") if tm is not None else ""
+                if st == "starting":
+                    return "Connecting (TOR)"
+                self.is_connected = False
+                return "Disconnected (TOR)"
             if backend in self.USERSPACE_BACKENDS:
                 # The watchdog parses these strings: keep "Connected (<KIND>: <name>)",
                 # "Connecting (<KIND>: <name>)" and "Disconnected (<KIND>)".
@@ -5145,7 +5392,8 @@ try:
             # needed to know the mode.
             try:
                 if nova_profiles.load_selection(get_base_dir()).get("mode") in (
-                    nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE
+                    nova_profiles.MODE_GROUP, nova_profiles.MODE_PROFILE,
+                    nova_profiles.MODE_OPERA, nova_profiles.MODE_TOR,
                 ):
                     if not self.is_connected:
                         return "Disconnected (PROFILE)"
@@ -5979,14 +6227,20 @@ try:
                 pass
 
         def is_port_open(self, port):
+            try:
+                import nova_native
+                res = nova_native.is_tcp_port_listening(port)
+                if res is not None:
+                    return res
+            except Exception:
+                pass
             import socket
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(1)
-                result = sock.connect_ex(('127.0.0.1', port))
-                sock.close()
-                return result == 0
-            except: return False
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.2)
+                    return sock.connect_ex(('127.0.0.1', int(port))) == 0
+            except Exception:
+                return False
 
         def _test_socks5_internet(self, port, timeout=2.0):
             if getattr(self, "active_backend", "") in self.USERSPACE_BACKENDS:
@@ -6129,8 +6383,9 @@ try:
                 return
 
             backend = getattr(self, "active_backend", "")
-            if backend in self.USERSPACE_BACKENDS:
-                self.log_func("[RU] Отключение MASQUE..." if backend == "masque" else "[RU] Отключение AWG...")
+            if backend in self.USERSPACE_BACKENDS or backend in ("opera", "tor"):
+                label = "MASQUE" if backend == "masque" else backend.upper()
+                self.log_func(f"[RU] Отключение {label}...")
                 self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
                 self.is_connected = False
                 return
@@ -7646,15 +7901,16 @@ try:
 
         def apply(self, choice, still_current):
             """Bring the reserve up for `choice` ({"group", "profile"}). Runs on a worker thread."""
-            group = str((choice or {}).get("group") or "").strip()
-            profile = str((choice or {}).get("profile") or "").strip()
+            choice = nova_vpn_slots.normalize_secondary_profile_block(choice)
+            group, profile = choice["group"], choice["profile"]
             with self._lock:
                 same = (self._running and self._profile_id
-                        and (profile == self._profile_id or (not profile and self._profile_group == group)))
+                        and (profile == self._profile_id or (not profile and self._profile_group == group))
+                        and all(choice.get(key) == self._choice.get(key) for key in ("country", "port")))
                 self._running = True
-                if {"group": group, "profile": profile} != self._choice:
+                if choice != self._choice:
                     self._tried_ids = set()
-                self._choice = {"group": group, "profile": profile}
+                self._choice = choice
                 self._next_walk_at = 0.0
             if same and self.is_up():
                 self.log_func(f"[VPN] Дополнительный VPN: профиль {self._profile_id} уже работает.")
@@ -7728,6 +7984,8 @@ try:
                     sel["subscription"] = nova_profiles.NOVA_LIST_SUBSCRIPTION
             else:
                 return []
+            if nova_vpn_slots.primary_kind_of_group(group) == nova_vpn_slots.PRIMARY_PROTON:
+                sel.update(country=choice.get("country"), port=choice.get("port"))
             try:
                 records = nova_profiles.list_profiles(base)
                 stats = nova_profiles.load_stats(base)
@@ -8201,6 +8459,7 @@ try:
         PROFILE_AUTO_FAIL_SEC = nova_vpn_slots.AUTO_GROUP_BUDGET_SEC
         # Tor that is still bootstrapping (not «failed») after this long yields to the next group.
         TOR_AUTO_BUDGET_SEC = nova_vpn_slots.AUTO_GROUP_BUDGET_SEC
+        STANDBY_STARTUP_GRACE_SEC = 25.0
 
         def __init__(self, log_func=None):
             self.log_func = log_func or _profiles_log
@@ -8208,6 +8467,8 @@ try:
             self.running = False
             self.mode = nova_vpn_slots.SECONDARY_AUTO
             self.kind = nova_vpn_slots.SECONDARY_OPERA
+            self._standby = False
+            self._started_at = 0.0
             self.region = "EU"
             self.entry = nova_vpn_slots.TOR_ENTRY_AUTO
             self.profile_choice = {"group": "", "profile": ""}
@@ -8235,11 +8496,27 @@ try:
         # -- queries: cheap, any thread -------------------------------------------------------
 
         def serving_kind(self):
-            return self.kind
+            with self._lock:
+                if self.mode == nova_vpn_slots.SECONDARY_OFF or self._standby:
+                    return nova_vpn_slots.SECONDARY_OFF
+                return self.kind
+
+        def is_standby(self):
+            with self._lock:
+                return bool(self.running and self.mode == nova_vpn_slots.SECONDARY_AUTO and self._standby)
+
+        def is_off(self):
+            with self._lock:
+                return self.mode == nova_vpn_slots.SECONDARY_OFF
+
+        def is_needed(self):
+            return self.serving_kind() != nova_vpn_slots.SECONDARY_OFF
 
         def opera_wanted(self):
             """Whether the watchdog should keep Opera alive right now."""
             with self._lock:
+                if self.mode == nova_vpn_slots.SECONDARY_OFF or self._standby:
+                    return False
                 if not self.running:
                     return True  # before the first start the watchdog behaves as it always did
                 return self.kind == nova_vpn_slots.SECONDARY_OPERA or bool(self._trial_started)
@@ -8269,9 +8546,12 @@ try:
             return runner.country()
 
         def is_up(self):
-            if self.kind == nova_vpn_slots.SECONDARY_TOR:
+            kind = self.serving_kind()
+            if kind == nova_vpn_slots.SECONDARY_OFF:
+                return False
+            if kind == nova_vpn_slots.SECONDARY_TOR:
                 return tor_route_ready()
-            if self.kind == nova_vpn_slots.SECONDARY_PROFILE:
+            if kind == nova_vpn_slots.SECONDARY_PROFILE:
                 runner = self.profile_runner(create=False)
                 return bool(runner is not None and runner.is_up())
             opm = globals().get("opera_proxy_manager")
@@ -8281,7 +8561,12 @@ try:
                 return False
 
         def label(self):
-            if self.kind == nova_vpn_slots.SECONDARY_TOR:
+            if self.mode == nova_vpn_slots.SECONDARY_OFF:
+                return "ВЫКЛ"
+            if self._standby:
+                return "ОЖИД."
+            kind = self.kind
+            if kind == nova_vpn_slots.SECONDARY_TOR:
                 return nova_vpn_slots.secondary_indicator_label(nova_vpn_slots.SECONDARY_TOR)
             if self.kind == nova_vpn_slots.SECONDARY_PROFILE:
                 runner = self.profile_runner(create=False)
@@ -8313,10 +8598,40 @@ try:
 
         # -- control ----------------------------------------------------------------------------
 
+        def _primary_serving_kind(self):
+            wm = globals().get("warp_manager")
+            if wm is not None and bool(getattr(wm, "is_connected", False)):
+                backend = str(getattr(wm, "active_backend", "") or "")
+                if backend in ("opera", "tor"):
+                    return backend
+                profile_id = str(getattr(wm, "active_profile_id", "") or "")
+                if profile_id:
+                    return nova_vpn_slots.primary_kind_of_group(profile_id.partition("/")[0]) or backend
+            if wm is not None:
+                with contextlib.suppress(Exception):
+                    return str(wm.get_primary_choice().get("kind") or "")
+            return ""
+
+        def _stop_secondary_transports(self):
+            runner = self.profile_runner(create=False)
+            if runner is not None:
+                with contextlib.suppress(Exception):
+                    runner.stop()
+            wm = globals().get("warp_manager")
+            primary_backend = str(getattr(wm, "active_backend", "") or "") if wm is not None else ""
+            primary_up = bool(wm is not None and getattr(wm, "is_connected", False))
+            if not (primary_up and primary_backend == "opera"):
+                opm = globals().get("opera_proxy_manager")
+                if opm is not None:
+                    with contextlib.suppress(Exception):
+                        opm.stop()
+            self._stop_tor_unless_needed()
+
         def start(self):
-            """Core start: bring up the first attempt of the persisted choice. Runs on a worker."""
+            """Core start: bring up the persisted choice, or standby when Primary already covers everything."""
             with self._lock:
-                choice = nova_vpn_slots.secondary_choice(load_routing_settings())
+                settings = load_routing_settings()
+                choice = nova_vpn_slots.secondary_choice(settings)
                 last = None
                 if choice["mode"] == nova_vpn_slots.SECONDARY_AUTO:
                     try:
@@ -8325,22 +8640,63 @@ try:
                         last = None
                 self.running = True
                 self._run_id = globals().get("SERVICE_RUN_ID")
+                self._started_at = time.time()
                 self.mode = choice["mode"]
-                self.profile_choice = {"group": choice.get("profile_group", ""),
-                                       "profile": choice.get("profile", "")}
-                self._attempts = self._ring(choice, last)
-                self._index = 0
+                self.profile_choice = nova_vpn_slots.secondary_profile_choice(choice)
                 self._reset_trial()
                 self._generation += 1
                 generation = self._generation
-                attempt = self._attempts[0]
+                if choice["mode"] == nova_vpn_slots.SECONDARY_OFF:
+                    self._standby = False
+                    self.kind = nova_vpn_slots.SECONDARY_OFF
+                    self._attempts = []
+                    self._index = 0
+                elif choice["mode"] == nova_vpn_slots.SECONDARY_AUTO:
+                    wm = globals().get("warp_manager")
+                    if wm is not None and hasattr(wm, "get_primary_choice"):
+                        primary_choice = wm.get_primary_choice()
+                    else:
+                        load_sel = getattr(nova_profiles, "load_selection", None)
+                        primary_choice = (
+                            nova_vpn_slots.primary_choice_from_selection(load_sel(get_base_dir()))
+                            if callable(load_sel) else {"kind": nova_vpn_slots.PRIMARY_AUTO}
+                        )
+                    if nova_vpn_slots.secondary_auto_should_defer_startup(
+                        choice["mode"], primary_choice.get("kind", ""), routes=settings.get("routes"),
+                    ):
+                        self._standby = True
+                        self.kind = nova_vpn_slots.SECONDARY_OFF
+                        self._attempts = []
+                        self._index = 0
+                        self.log_func("[VPN] Дополнительный VPN (Авто): ожидание — основной VPN зарубежный, маршруты на Доп. не заданы.")
+                    else:
+                        self._standby = False
+                        self._attempts = self._ring(choice, last, primary_kind=self._primary_serving_kind())
+                        self._index = 0
+                else:
+                    self._standby = False
+                    self._attempts = self._ring(choice, last, primary_kind=self._primary_serving_kind())
+                    self._index = 0
+                if self.mode == nova_vpn_slots.SECONDARY_OFF or self._standby:
+                    attempt = None
+                elif self._attempts:
+                    attempt = self._attempts[0]
+                else:
+                    self._standby = True
+                    self.kind = nova_vpn_slots.SECONDARY_OFF
+                    attempt = None
+            if attempt is None:
+                with self._switch_lock:
+                    self._stop_secondary_transports()
+                self._refresh_pac()
+                return True
             self._activate(generation, attempt, "запуск")
             return True
 
         @staticmethod
-        def _ring(choice, last):
+        def _ring(choice, last, primary_kind=""):
             """Auto skips missing/invalid saved nodes and empty profile groups."""
-            attempts = nova_vpn_slots.secondary_attempts(choice, last)
+            attempts = nova_vpn_slots.secondary_attempts(choice, last, primary_kind=primary_kind)
             if choice.get("mode") != nova_vpn_slots.SECONDARY_AUTO:
                 return attempts
             records = []
@@ -8361,40 +8717,162 @@ try:
                         else a[1] in ids or a[1] in groups
                         or a[1] == "Custom" and "VLESS" in groups)]
 
+        def sync_demand(self, needed, reason=""):
+            """Switch Auto between active and standby when Primary coverage or route rules change."""
+            with self._lock:
+                if not self.running or self._activating or self.mode != nova_vpn_slots.SECONDARY_AUTO:
+                    return False
+                if needed:
+                    if not self._standby and self.kind != nova_vpn_slots.SECONDARY_OFF:
+                        return False
+                    choice = nova_vpn_slots.secondary_choice(load_routing_settings())
+                    try:
+                        last = nova_vpn_slots.load_last(get_base_dir()).get("secondary")
+                    except Exception:
+                        last = None
+                    attempts = self._ring(choice, last, primary_kind=self._primary_serving_kind())
+                    if not attempts:
+                        return False
+                    self._standby = False
+                    self._attempts = attempts
+                    self._index = 0
+                    self._reset_trial()
+                    self._generation += 1
+                    gen = self._generation
+                    attempt = attempts[0]
+                    why = str(reason or "потребовался дополнительный VPN")
+                else:
+                    if self._standby and self.kind == nova_vpn_slots.SECONDARY_OFF:
+                        return False
+                    self._standby = True
+                    self.kind = nova_vpn_slots.SECONDARY_OFF
+                    self._reset_trial()
+                    self._generation += 1
+                    gen = self._generation
+                    attempt = None
+                    why = str(reason or "основной VPN покрывает все маршруты")
+            if attempt is not None:
+                self.log_func(f"[VPN] Дополнительный VPN (Авто): запускаем ({why}).")
+                self._activate_async(gen, attempt, why)
+            else:
+                self.log_func(f"[VPN] Дополнительный VPN (Авто): переведён в режим ожидания — {why}.")
+                def _stop_async():
+                    with self._switch_lock:
+                        self._stop_secondary_transports()
+                    self._refresh_pac()
+                threading.Thread(target=_stop_async, daemon=True, name="NovaSecondaryStandby").start()
+            return True
+
+        def yield_transport(self, kind):
+            """Yield singleton Opera (1371) or Tor (1375) when Primary claims it."""
+            kind = str(kind or "").strip().lower()
+            if kind not in (nova_vpn_slots.SECONDARY_OPERA, nova_vpn_slots.SECONDARY_TOR):
+                return False
+            with self._lock:
+                if not self.running:
+                    return False
+                if kind == nova_vpn_slots.SECONDARY_OPERA and self._trial_started and self.serving_kind() != kind:
+                    self._reset_trial()
+                    return True
+                if self.serving_kind() != kind:
+                    return False
+                if self.mode == nova_vpn_slots.SECONDARY_AUTO:
+                    choice = nova_vpn_slots.secondary_choice(load_routing_settings())
+                    attempts = self._ring(choice, None, primary_kind=kind)
+                    if attempts:
+                        self._attempts = attempts
+                        self._index = 0
+                        self._reset_trial()
+                        self._generation += 1
+                        self._activate_async(self._generation, attempts[0], f"основной занял {kind}")
+                        return True
+                    self._standby = True
+                self.kind = nova_vpn_slots.SECONDARY_OFF
+                self._reset_trial()
+                self._generation += 1
+            self._refresh_pac()
+            return True
+
         def apply_now(self, reason=""):
             """The choice changed in the UI: switch at once, keeping a reserve that already fits."""
             if not self.running:
                 self.log_func("[VPN] Дополнительный VPN сохранён — применится при подключении.")
                 return False
             with self._lock:
-                choice = nova_vpn_slots.secondary_choice(load_routing_settings())
+                settings = load_routing_settings()
+                choice = nova_vpn_slots.secondary_choice(settings)
+                if choice["mode"] == nova_vpn_slots.SECONDARY_OFF:
+                    self.mode = nova_vpn_slots.SECONDARY_OFF
+                    self.kind = nova_vpn_slots.SECONDARY_OFF
+                    self._standby = False
+                    self._attempts = []
+                    self._index = 0
+                    self._reset_trial()
+                    self._generation += 1
+                    stop_only = True
+                else:
+                    stop_only = False
                 current = {"kind": self.kind, "region": self.region, "entry": self.entry}
                 if choice["mode"] == nova_vpn_slots.SECONDARY_AUTO:
                     remembered = nova_vpn_slots.load_last(get_base_dir()).get("secondary")
                     if remembered:
                         current = remembered
-                previous_profile = dict(self.profile_choice)
-                self.mode = choice["mode"]
-                self.profile_choice = {"group": choice.get("profile_group", ""),
-                                       "profile": choice.get("profile", "")}
-                self._attempts = self._ring(choice, current)
-                self._index = 0
-                self._reset_trial()
-                self._generation += 1
-                generation = self._generation
-                attempt = self._attempts[0]
-                if attempt[0] == nova_vpn_slots.SECONDARY_PROFILE:
+                if not stop_only:
+                    previous_profile = dict(self.profile_choice)
+                    self.mode = choice["mode"]
+                    self.profile_choice = nova_vpn_slots.secondary_profile_choice(choice)
                     if self.mode == nova_vpn_slots.SECONDARY_AUTO:
-                        target = str(attempt[1])
-                        self.profile_choice = ({"group": target.partition("/")[0], "profile": target}
-                                               if "/" in target else {"group": target, "profile": ""})
-                    # Compare the actual Auto attempt, not the stale manual settings block.
-                    same = (self.kind == nova_vpn_slots.SECONDARY_PROFILE
-                            and previous_profile == self.profile_choice)
+                        runtime = globals().get("vpn_slots_runtime")
+                        wm = globals().get("warp_manager")
+                        p_up = bool(wm and getattr(wm, "is_connected", False))
+                        p_kind = self._primary_serving_kind()
+                        p_foreign = bool(runtime.primary_foreign()) if runtime is not None else False
+                        p_country = runtime.primary_country() if (runtime is not None and p_up) else ""
+                        if not nova_vpn_slots.secondary_needed(
+                            nova_vpn_slots.SECONDARY_AUTO, p_up, p_foreign,
+                            primary_kind=p_kind, primary_country=p_country,
+                            routes=settings.get("routes"),
+                        ):
+                            self._standby = True
+                            self.kind = nova_vpn_slots.SECONDARY_OFF
+                            self._attempts = []
+                            self._index = 0
+                            self._reset_trial()
+                            self._generation += 1
+                            stop_only = True
+                    if not stop_only:
+                        self._standby = False
+                        self._attempts = self._ring(choice, current, primary_kind=self._primary_serving_kind())
+                        self._index = 0
+                        self._reset_trial()
+                        self._generation += 1
+                        generation = self._generation
+                        if not self._attempts:
+                            self._standby = True
+                            self.kind = nova_vpn_slots.SECONDARY_OFF
+                            stop_only = True
+                        else:
+                            attempt = self._attempts[0]
+                            if attempt[0] == nova_vpn_slots.SECONDARY_PROFILE:
+                                if self.mode == nova_vpn_slots.SECONDARY_AUTO:
+                                    target = str(attempt[1])
+                                    self.profile_choice = ({"group": target.partition("/")[0], "profile": target}
+                                                           if "/" in target else {"group": target, "profile": ""})
+                                same = (self.kind == nova_vpn_slots.SECONDARY_PROFILE
+                                        and previous_profile == self.profile_choice)
+                            else:
+                                same = (attempt[0] == self.kind
+                                        and (attempt[1] == self.region if attempt[0] == nova_vpn_slots.SECONDARY_OPERA
+                                             else attempt[1] == self.entry))
+            if stop_only:
+                with self._switch_lock:
+                    self._stop_secondary_transports()
+                self._refresh_pac()
+                if self.mode == nova_vpn_slots.SECONDARY_OFF:
+                    self.log_func("[VPN] Дополнительный VPN отключён.")
                 else:
-                    same = (attempt[0] == self.kind
-                            and (attempt[1] == self.region if attempt[0] == nova_vpn_slots.SECONDARY_OPERA
-                                 else attempt[1] == self.entry))
+                    self.log_func("[VPN] Дополнительный VPN (Авто): режим ожидания.")
+                return True
             opm = globals().get("opera_proxy_manager")
             if same and attempt[0] == nova_vpn_slots.SECONDARY_OPERA:
                 # Opera's own failover may be on US while the slot still says EU: «Авто» allowed that.
@@ -8440,6 +8918,9 @@ try:
                     return  # browsers are on Tor by their own route
             except Exception:
                 pass
+            wm = globals().get("warp_manager")
+            if wm is not None and bool(getattr(wm, "is_connected", False)) and getattr(wm, "active_backend", "") == "tor":
+                return  # Primary VPN owns Tor right now
             tm = get_tor_manager(create=False)
             if tm is None:
                 return
@@ -8509,7 +8990,12 @@ try:
                         target = choice.get("profile") or choice.get("group") or "?"
                         self.log_func(f"[VPN] Дополнительный VPN: свой профиль ({target}) — {reason}.")
                         self._stop_tor_unless_needed()
-                        if opm is not None:
+                        wm_live = globals().get("warp_manager")
+                        primary_uses_opera = bool(
+                            wm_live is not None and getattr(wm_live, "is_connected", False)
+                            and getattr(wm_live, "active_backend", "") == "opera"
+                        )
+                        if opm is not None and not primary_uses_opera:
                             with contextlib.suppress(Exception):
                                 opm.stop()
                         if self._still_current(generation):
@@ -8532,7 +9018,12 @@ try:
                     else:
                         self.log_func(f"[VPN] Дополнительный VPN: Tor, вход {self.entry} ({reason}). "
                                       "Через Tor идёт только TCP, и он медленнее Opera.")
-                        if opm is not None:
+                        wm_live = globals().get("warp_manager")
+                        primary_uses_opera = bool(
+                            wm_live is not None and getattr(wm_live, "is_connected", False)
+                            and getattr(wm_live, "active_backend", "") == "opera"
+                        )
+                        if opm is not None and not primary_uses_opera:
                             with contextlib.suppress(Exception):
                                 opm.stop()
                         tm = get_tor_manager()
@@ -8576,7 +9067,9 @@ try:
             with self._lock:
                 if not self.running or self._activating:
                     return
-                kind = self.kind
+                kind = self.serving_kind()
+                if kind == nova_vpn_slots.SECONDARY_OFF:
+                    return
                 if kind == nova_vpn_slots.SECONDARY_TOR:
                     up = bool(tor_ready)
                 elif kind == nova_vpn_slots.SECONDARY_PROFILE:
@@ -8669,6 +9162,9 @@ try:
                 safe_trace(f"[VPN] Opera trial start failed: {e}")
 
         def _stop_opera_quietly(self):
+            wm = globals().get("warp_manager")
+            if wm is not None and bool(getattr(wm, "is_connected", False)) and getattr(wm, "active_backend", "") == "opera":
+                return
             opm = globals().get("opera_proxy_manager")
             with contextlib.suppress(Exception):
                 if opm is not None and not self.opera_wanted():
@@ -8878,6 +9374,8 @@ try:
             if not bool(globals().get("is_service_active", False)) or ctl is None or not ctl.running:
                 return None
             kind = ctl.serving_kind()
+            if kind == nova_vpn_slots.SECONDARY_OFF:
+                return None
             if kind == nova_vpn_slots.SECONDARY_PROFILE:
                 helper = ctl.profile_runner(create=False)
                 proc = getattr(helper, "_process", None)
@@ -8917,7 +9415,15 @@ try:
                     secondary_up = self._route_secondary_up is not False
                 if primary is not None and primary_up:
                     wm = globals().get("warp_manager")
-                    routes["warp-socks"] = (primary, "socks5", int(wm.port))
+                    backend = str(getattr(wm, "active_backend", "") or "") if wm is not None else ""
+                    if backend == "opera":
+                        routes["warp-socks"] = (primary, "http", 1371)
+                    elif backend == "tor":
+                        tm = globals().get("tor_manager")
+                        t_port = int(getattr(tm, "socks_port", 0) or nova_tor.SOCKS_PORT)
+                        routes["warp-socks"] = (primary, "socks5", t_port)
+                    else:
+                        routes["warp-socks"] = (primary, "socks5", int(wm.port))
                 if secondary is not None and secondary_up:
                     ports = nova_vpn_slots.secondary_ports(secondary[0])
                     kind = "socks5" if ports.get("socks_port") else "http"
@@ -8999,11 +9505,17 @@ try:
                     slept += 0.25
 
         @staticmethod
-        def _primary_kind(backend, profile_id):
+        def _primary_kind(backend, profile_id, subscription=""):
             backend = str(backend or "")
+            if backend == "opera":
+                return nova_vpn_slots.PRIMARY_OPERA
+            if backend == "tor":
+                return nova_vpn_slots.PRIMARY_TOR
             if backend == "masque":
                 return nova_vpn_slots.PRIMARY_CF_MASQUE
             if backend == "vless":
+                if str(subscription or "") == nova_vpn_slots.NOVA_LIST_SUBSCRIPTION:
+                    return nova_vpn_slots.PRIMARY_NOVA
                 return nova_vpn_slots.PRIMARY_VLESS
             if backend == "awg":
                 group = str(profile_id or "").partition("/")[0]
@@ -9016,6 +9528,7 @@ try:
             wm = globals().get("warp_manager")
             backend = str(getattr(wm, "active_backend", "") or "") if wm is not None else ""
             profile_id = str(getattr(wm, "active_profile_id", "") or "") if wm is not None else ""
+            profile_sub = str(getattr(wm, "active_profile_subscription", "") or "") if wm is not None else ""
             with self._lock:
                 route_primary = self._route_primary_up
                 route_secondary = self._route_secondary_up
@@ -9036,26 +9549,51 @@ try:
             if primary_up and key and now >= self._probe_due:
                 self._start_probe(key, wm)
 
-            primary_kind = self._primary_kind(backend, profile_id) if primary_up else ""
+            primary_kind = self._primary_kind(backend, profile_id, profile_sub) if primary_up else ""
             primary_label = ""
             with contextlib.suppress(Exception):
                 primary_label = str(wm.get_vpn_label() or "") if wm is not None else ""
+            routing_settings = load_routing_settings()
+            sec_choice = get_secondary_vpn_choice(routing_settings)
             ctl = get_secondary_vpn_controller(create=False)
-            secondary_kind = ctl.serving_kind() if ctl is not None and ctl.running else nova_vpn_slots.SECONDARY_OPERA
+            country = self.primary_country() if primary_up else ""
+            sec_needed = nova_vpn_slots.secondary_needed(
+                sec_choice["mode"], primary_up, bool(primary_up and self.primary_foreign()),
+                primary_kind=primary_kind, primary_country=country,
+                routes=routing_settings.get("routes"),
+            )
+            if (ctl is not None and ctl.running and ctl.is_standby() and not primary_up
+                    and bool(getattr(wm, "_is_starting_now", False))
+                    and (now - float(getattr(ctl, "_started_at", 0.0) or 0.0)) < ctl.STANDBY_STARTUP_GRACE_SEC):
+                p_choice_kind = str((wm.get_primary_choice() if wm is not None else {}).get("kind") or "")
+                if not nova_vpn_slots.secondary_needed(
+                    nova_vpn_slots.SECONDARY_AUTO, True, True,
+                    primary_kind=p_choice_kind,
+                    routes=routing_settings.get("routes"),
+                ):
+                    sec_needed = False
+            if ctl is not None and ctl.running:
+                ctl.sync_demand(sec_needed)
+            secondary_kind = (
+                ctl.serving_kind() if ctl is not None and ctl.running
+                else (nova_vpn_slots.SECONDARY_OFF if not sec_needed else nova_vpn_slots.SECONDARY_OPERA)
+            )
             secondary_label = ""
             with contextlib.suppress(Exception):
-                secondary_label = ctl.label() if ctl is not None else "EU"
-            if route_secondary is not None:
+                secondary_label = ctl.label() if ctl is not None else ("ВЫКЛ" if not sec_needed else "EU")
+            if secondary_kind == nova_vpn_slots.SECONDARY_OFF:
+                secondary_up = False
+            elif route_secondary is not None:
                 secondary_up = bool(active and route_secondary)
             else:
                 secondary_up = bool(active and ctl is not None and ctl.is_up())
             self._refresh_secondary_exit(secondary_up, now)
             secondary_country = self.secondary_country() if secondary_up else ""
-            country = self.primary_country() if primary_up else ""
             state = nova_vpn_slots.make_egress_state(
                 primary_up=primary_up, primary_kind=primary_kind, primary_label=primary_label,
                 primary_country=country, secondary_up=secondary_up, secondary_kind=secondary_kind,
                 secondary_label=secondary_label, secondary_country=secondary_country,
+                secondary_needed=sec_needed,
                 dns_ai=bool((globals().get("dns_ai_active_for_routing") or (lambda: False))()), now=now,
             )
             core = json.dumps({k: v for k, v in state.items() if k != "updated_at"}, sort_keys=True)
@@ -9118,19 +9656,25 @@ try:
                 self._probe_running = True
                 # Not due again until this run reports; its own result sets the next time.
                 self._probe_due = time.time() + 3600.0
-            port = int(getattr(wm, "port", 1370) or 1370)
+            backend = str(getattr(wm, "active_backend", "") or "")
+            if backend == "opera":
+                probe_kind, port = "http", 1371
+            elif backend == "tor":
+                tm = globals().get("tor_manager")
+                probe_kind, port = "socks5", int(getattr(tm, "socks_port", 0) or nova_tor.SOCKS_PORT)
+            else:
+                probe_kind, port = "socks5", int(getattr(wm, "port", 1370) or 1370)
             label = ""
             with contextlib.suppress(Exception):
                 label = str(wm.get_vpn_label() or "")
-            # MASQUE opens each TCP flow slowly (0.2-6 s handshake, P19): give its measurement room.
-            budget = 25.0 if str(getattr(wm, "active_backend", "") or "") == "masque" else 12.0
-            threading.Thread(target=self._probe_worker, args=(key, port, label, budget), daemon=True,
+            budget = 25.0 if backend in ("masque", "tor") else 12.0
+            threading.Thread(target=self._probe_worker, args=(key, probe_kind, port, label, budget), daemon=True,
                              name="NovaExitProbe").start()
 
-        def _probe_worker(self, key, port, label, budget=12.0):
+        def _probe_worker(self, key, probe_kind, port, label, budget=12.0):
             try:
                 try:
-                    result = nova_exit_probe.probe_exit_country("socks5", port, budget=budget)
+                    result = nova_exit_probe.probe_exit_country(probe_kind, port, budget=budget)
                 except nova_exit_probe.ProbeError as e:
                     with self._lock:
                         if self._primary_key != key:
@@ -9357,12 +9901,19 @@ try:
             return self._parse_ip_list_entries(lines)
 
         def is_port_open(self, port):
+            try:
+                import nova_native
+                res = nova_native.is_tcp_port_listening(port)
+                if res is not None:
+                    return res
+            except Exception:
+                pass
             import socket
-            for connect_timeout in (0.5, 1.5):
+            for connect_timeout in (0.25, 0.8):
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                         s.settimeout(connect_timeout)
-                        if s.connect_ex(('127.0.0.1', port)) == 0:
+                        if s.connect_ex(('127.0.0.1', int(port))) == 0:
                             return True
                 except OSError:
                     pass
@@ -9418,16 +9969,29 @@ try:
                 
                 # Use overrides from watchdog if provided (prevents race condition),
                 # otherwise check status ourselves.
+                wm = globals().get("warp_manager")
+                primary_backend = str(getattr(wm, "active_backend", "") or "") if wm is not None else ""
                 if warp_override is not None:
                     warp_active = bool(warp_override)
                     warp_port_open = warp_active
                     warp_connected = warp_active
+                elif primary_backend == "opera":
+                    warp_port_open = self.is_port_open(1371)
+                    warp_socks_ok = self._is_http_proxy_alive(1371) if warp_port_open else False
+                    warp_connected = bool(getattr(wm, "is_connected", False)) if wm is not None else warp_port_open
+                    warp_active = bool(warp_port_open and warp_connected and warp_socks_ok)
+                elif primary_backend == "tor":
+                    tm = globals().get("tor_manager")
+                    t_socks = int(getattr(tm, "socks_port", 0) or nova_tor.SOCKS_PORT)
+                    warp_port_open = self.is_port_open(t_socks)
+                    warp_socks_ok = bool(tor_route_ready())
+                    warp_connected = bool(getattr(wm, "is_connected", False)) if wm is not None else warp_socks_ok
+                    warp_active = bool(warp_port_open and warp_connected and warp_socks_ok)
                 else:
                     warp_port_open = self.is_port_open(self.warp_port)
                     warp_connected = False
                     warp_socks_ok = False
                     try:
-                        wm = globals().get("warp_manager")
                         if wm is not None:
                             warp_connected = bool(getattr(wm, "is_connected", False))
                             if warp_port_open and warp_connected:
@@ -9450,17 +10014,24 @@ try:
                         warp_socks_ok = bool(warp_port_open and warp_connected and globals().get("warp_manager") is None)
                     warp_active = bool(warp_port_open and warp_connected and warp_socks_ok)
 
-                # The secondary slot: Opera's HTTP proxy on 1371, or Tor. `opera_override` is the
-                # watchdog's verdict about that slot, whichever of the two serves it.
+                # The secondary slot: Opera's HTTP proxy on 1371, Tor, an own profile, or OFF/standby.
                 secondary_ctl = globals().get("secondary_vpn_controller")
-                secondary_kind = (
-                    secondary_ctl.serving_kind()
-                    if secondary_ctl is not None and secondary_ctl.running
-                    else nova_vpn_slots.SECONDARY_OPERA
-                )
+                if secondary_ctl is not None and secondary_ctl.running:
+                    secondary_kind = secondary_ctl.serving_kind()
+                else:
+                    secondary_kind = (
+                        nova_vpn_slots.SECONDARY_OFF
+                        if nova_vpn_slots.secondary_choice(routing_settings).get("mode") == nova_vpn_slots.SECONDARY_OFF
+                        else nova_vpn_slots.SECONDARY_OPERA
+                    )
+                secondary_is_off = secondary_kind == nova_vpn_slots.SECONDARY_OFF
                 secondary_is_tor = secondary_kind == nova_vpn_slots.SECONDARY_TOR
                 secondary_is_profile = secondary_kind == nova_vpn_slots.SECONDARY_PROFILE
-                if opera_override is not None:
+                if secondary_is_off:
+                    opera_active = False
+                    opera_port_open = False
+                    opera_proxy_ok = False
+                elif opera_override is not None:
                     opera_active = bool(opera_override)
                     opera_port_open = opera_active
                     opera_proxy_ok = opera_active
@@ -9480,7 +10051,7 @@ try:
                     opera_active = bool(opera_port_open and opera_proxy_ok)
                 secondary_active = opera_active
                 secondary_route = "; ".join(nova_vpn_slots.secondary_pac_tokens(secondary_kind))
-                primary_route = f"SOCKS5 127.0.0.1:{self.warp_port}"
+                primary_route = "; ".join(nova_vpn_slots.primary_pac_tokens(primary_backend, socks_port=int(self.warp_port)))
                 # EU-list traffic takes the primary only while its measured exit is abroad.
                 slots_runtime = globals().get("vpn_slots_runtime")
                 primary_foreign = bool(slots_runtime.primary_foreign()) if slots_runtime is not None else False
@@ -9598,7 +10169,9 @@ try:
                 # is what they did before this slot existed.
                 if self._sync_winhttp_proxy:
                     try:
-                        if opera_active and not secondary_is_tor and not secondary_is_profile:
+                        if (opera_active and not secondary_is_tor and not secondary_is_profile and not secondary_is_off) or (
+                            warp_active and primary_backend == "opera"
+                        ):
                             if not self._winhttp_proxy_applied:
                                 self._apply_winhttp_proxy()
                         else:
@@ -10385,6 +10958,7 @@ function FindProxyForURLEx(url, host) {{
                                 if os.path.exists(self.pac_file):
                                     self_handler.send_response(200)
                                     self_handler.send_header('Content-type', 'application/x-ns-proxy-autoconfig')
+                                    self_handler.send_header('X-Nova-PAC', '1')
                                     self_handler.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
                                     self_handler.send_header('Pragma', 'no-cache')
                                     self_handler.send_header('Expires', '0')
@@ -12089,14 +12663,20 @@ function FindProxyForURLEx(url, host) {{
             attempts_by_label = {}
             try:
                 wm = globals().get("warp_manager")
-                warp_port = int(getattr(wm, "port", 1370) or 1370) if wm is not None else 1370
-                attempts_by_label["warp-socks"] = {
-                    "kind": "socks5",
-                    "host": "127.0.0.1",
-                    "port": warp_port,
-                    "label": "warp-socks",
-                    "timeout": 1.6,
-                }
+                p_backend = str(getattr(wm, "active_backend", "") or "") if wm is not None else ""
+                if p_backend in ("opera", "tor"):
+                    p_attempt = nova_vpn_slots.primary_attempt({"primary": {"kind": p_backend}}, timeout=1.6)
+                    if p_attempt:
+                        attempts_by_label["warp-socks"] = p_attempt
+                else:
+                    warp_port = int(getattr(wm, "port", 1370) or 1370) if wm is not None else 1370
+                    attempts_by_label["warp-socks"] = {
+                        "kind": "socks5",
+                        "host": "127.0.0.1",
+                        "port": warp_port,
+                        "label": "warp-socks",
+                        "timeout": 1.6,
+                    }
             except:
                 attempts_by_label["warp-socks"] = {
                     "kind": "socks5",
@@ -12110,34 +12690,34 @@ function FindProxyForURLEx(url, host) {{
             if ctl is not None and ctl.running:
                 with contextlib.suppress(Exception):
                     secondary_kind = str(ctl.serving_kind() or "")
-            # Opera is the only tenant whose port this manager knows; Tor and an own profile have
-            # their own, and nova_vpn_slots is the one place that maps a kind to them.
-            managed_secondary = secondary_kind in (nova_vpn_slots.SECONDARY_TOR,
-                                                   nova_vpn_slots.SECONDARY_PROFILE)
-            try:
-                if managed_secondary:
-                    attempt = nova_vpn_slots.secondary_http_attempt(
-                        {"secondary": {"kind": secondary_kind}}, timeout=2.2)
-                    attempt.pop("first_byte_timeout", None)
-                    attempts_by_label["opera-http"] = attempt
-                else:
-                    opm = globals().get("opera_proxy_manager")
-                    opera_port = int(getattr(opm, "port", 1371) or 1371) if opm is not None else 1371
+            if secondary_kind != nova_vpn_slots.SECONDARY_OFF:
+                managed_secondary = secondary_kind in (nova_vpn_slots.SECONDARY_TOR,
+                                                       nova_vpn_slots.SECONDARY_PROFILE)
+                try:
+                    if managed_secondary:
+                        attempt = nova_vpn_slots.secondary_http_attempt(
+                            {"secondary": {"kind": secondary_kind}}, timeout=2.2)
+                        if attempt:
+                            attempt.pop("first_byte_timeout", None)
+                            attempts_by_label["opera-http"] = attempt
+                    else:
+                        opm = globals().get("opera_proxy_manager")
+                        opera_port = int(getattr(opm, "port", 1371) or 1371) if opm is not None else 1371
+                        attempts_by_label["opera-http"] = {
+                            "kind": "http",
+                            "host": "127.0.0.1",
+                            "port": opera_port,
+                            "label": "opera-http",
+                            "timeout": 2.2,
+                        }
+                except:
                     attempts_by_label["opera-http"] = {
                         "kind": "http",
                         "host": "127.0.0.1",
-                        "port": opera_port,
+                        "port": 1371,
                         "label": "opera-http",
                         "timeout": 2.2,
                     }
-            except:
-                attempts_by_label["opera-http"] = {
-                    "kind": "http",
-                    "host": "127.0.0.1",
-                    "port": 1371,
-                    "label": "opera-http",
-                    "timeout": 2.2,
-                }
             attempts_by_label["direct"] = {
                 "kind": "direct",
                 "label": "direct",
@@ -15357,32 +15937,29 @@ function FindProxyForURLEx(url, host) {{
     }
     DEFAULT_ROUTING_SETTINGS = {
         "version": CURRENT_VERSION,
-        "opera_region": "EU",
+        "opera_region": "US",
         # Which reserve runs next to the primary VPN: auto | opera | tor | profile
         # (nova_vpn_slots). The Opera region stays in opera_region above, the Tor entry in the
         # top-level "tor" block and the reserve profile in "secondary_profile" below — each tenant's
         # payload beside the block, not inside it, which is how the first two already worked.
-        "secondary": {"mode": "auto"},
+        "secondary": {"mode": "profile"},
         # Which imported profile serves the reserve when the mode is "profile": a group name alone
         # means any profile of it, in the group's own order; a profile id pins one node.
-        "secondary_profile": {"group": "", "profile": ""},
+        "secondary_profile": {"group": "Nova", "profile": ""},
         "routes": {
-            # Every row starts on «Авто» (owner 2026-11-14). A value the user saves is kept as saved:
-            # normalize_routing_settings only fills a missing key from here.
-            # Telegram: the relay picks its own egress per connection, and pinning it to WARP means a
-            # degraded tunnel takes the client down with it instead of moving to Opera or direct.
-            # AI apps on «Авто» never leave directly while a VPN with a non-RU/BY exit exists (D68).
+            # Clean-install defaults synced from owner's settings (2026-12-24). Saved user values
+            # are preserved: normalize_routing_settings only fills a missing key from here.
             "browser": "auto",
             "telegram": "auto",
             "whatsapp": "auto",
             "discord": "auto",
-            "games": "auto",
+            "games": "direct",
             "obs": "auto",
             "spotify": "auto",
-            "ai_apps": "auto",
+            "ai_apps": "direct",
         },
         "system": {
-            "suppress_game_overlay": False,
+            "suppress_game_overlay": True,
             "game_dvr_capture_backup": None,
             "ai_unlock": True,
             # Подключаться ли к VPN при запуске Nova. Выключенное автоподключение
@@ -15391,10 +15968,11 @@ function FindProxyForURLEx(url, host) {{
             "vpn_autoconnect": True,
             # Что делает индикатор DNS-AI: "auto" - следовать системе (стоит DNS-AI - работаем через него,
             # нет - системный DNS), "dns_ai" / "system" - явный выбор пользователя, он сильнее auto.
-            "dns_ai_choice": "auto",
+            "dns_ai_choice": "system",
             # Какой вход DNS-AI идёт первым: "auto" (dns -> cf -> ru) | "dns" | "cf" | "ru".
-            "dns_ai_entrance": "auto",
+            "dns_ai_entrance": "dns",
         },
+        "tor": {"entry": "vanilla"},
     }
 
     # Releases that still wrote "warp" as the Telegram default.
@@ -15469,6 +16047,7 @@ function FindProxyForURLEx(url, host) {{
             "secondary_profile": dict(DEFAULT_ROUTING_SETTINGS["secondary_profile"]),
             "routes": dict(DEFAULT_ROUTING_SETTINGS["routes"]),
             "system": dict(DEFAULT_ROUTING_SETTINGS["system"]),
+            "tor": dict(DEFAULT_ROUTING_SETTINGS["tor"]),
         }
         try:
             if not isinstance(data, dict):
@@ -16859,7 +17438,6 @@ function FindProxyForURLEx(url, host) {{
     btn_logs = None
     btn_update = None
     region_indicator_pill = None
-    dns_ai_indicator_pill = None
     update_button_default_fg = COLOR_TEXT_NORMAL
     update_button_available_fg = COLOR_TEXT_NORMAL
     update_state_lock = threading.Lock()
@@ -17474,6 +18052,13 @@ function FindProxyForURLEx(url, host) {{
 
     def is_local_port_open_quick(port, timeout=0.25):
         try:
+            import nova_native
+            res = nova_native.is_tcp_port_listening(port)
+            if res is not None:
+                return res
+        except Exception:
+            pass
+        try:
             import socket
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
@@ -17666,17 +18251,19 @@ function FindProxyForURLEx(url, host) {{
                 mw, mh = int(match.group(1)), int(match.group(2))
                 mx, my = int(match.group(3)), int(match.group(4))
 
-            # Получаем размеры лога
-            log_size_str = cached_log_size.split('+')[0]
-            lw, lh = 700, 450
-            m_log = re.match(r"(\d+)x(\d+)", log_size_str)
-            if m_log: lw, lh = int(m_log.group(1)), int(m_log.group(2))
-
             # Определяем границы монитора (кэш или запрос)
             if cached_mon_bounds:
                 mon_left, mon_top, mon_right, mon_bottom = cached_mon_bounds
             else:
                 mon_left, mon_top, mon_right, mon_bottom = get_monitor_work_area(mx + mw // 2, my + 10)
+
+            # Получаем размеры лога (не меньше дефолтных 700x450, если экран позволяет)
+            lw, lh = nova_desktop_ui.normalize_log_size(cached_log_size)
+            max_w = max(nova_desktop_ui.MIN_LOG_WIDTH, mon_right - mon_left)
+            max_h = max(nova_desktop_ui.MIN_LOG_HEIGHT, mon_bottom - mon_top)
+            lw = min(lw, max_w)
+            lh = min(lh, max_h)
+            cached_log_size = f"{lw}x{lh}"
 
             # Расчет
             cur_side = getattr(log_window, "current_side", None)
@@ -17908,10 +18495,13 @@ function FindProxyForURLEx(url, host) {{
         
         try:
             state = load_window_state()
-            cached_log_size = state.get("log_size", "700x450")
-        except: pass
+            lw, lh = nova_desktop_ui.normalize_log_size(state.get("log_size"))
+            cached_log_size = f"{lw}x{lh}"
+        except Exception:
+            cached_log_size = f"{nova_desktop_ui.DEFAULT_LOG_WIDTH}x{nova_desktop_ui.DEFAULT_LOG_HEIGHT}"
 
         log_window = tk.Toplevel(root)
+        log_window.minsize(nova_desktop_ui.MIN_LOG_WIDTH, nova_desktop_ui.MIN_LOG_HEIGHT)
         
         # FIX: Force apply cached size immediately to prevent "tiny window" issue
         if cached_log_size:
@@ -17961,7 +18551,14 @@ function FindProxyForURLEx(url, host) {{
         def save_log_size(event):
             global cached_log_size
             if event.widget == log_window:
-                geom = log_window.geometry()
+                try:
+                    if str(log_window.state()) != "normal":
+                        return
+                    geom = str(log_window.geometry())
+                except Exception:
+                    return
+                if not nova_desktop_ui.valid_log_geometry(geom):
+                    return
                 current_size = geom.split('+')[0]
                 if current_size != cached_log_size:
                     cached_log_size = current_size
@@ -27837,10 +28434,15 @@ function FindProxyForURLEx(url, host) {{
     def proxy_watchdog_worker(log_func):
         """Monitors WARP and Opera Proxy, restarts if crashed."""
         def is_local_port_open(port):
-            # Second try with a longer timeout: one missed 0.6 s loopback connect under load is
-            # not a closed port, and «закрыт» here restarts Opera outright.
+            try:
+                import nova_native
+                res = nova_native.is_tcp_port_listening(port)
+                if res is not None:
+                    return res
+            except Exception:
+                pass
             import socket
-            for connect_timeout in (0.6, 2.0):
+            for connect_timeout in (0.25, 0.8):
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                         s.settimeout(connect_timeout)
@@ -27957,31 +28559,39 @@ function FindProxyForURLEx(url, host) {{
                         except:
                             pass
                         continue
-                    warp_port = int(getattr(warp_manager, "port", 1370))
+                    primary_backend_now = str(getattr(warp_manager, "active_backend", "") or "")
                     warp_status = str(warp_manager.get_status() or "Unknown").strip()
                     warp_status_low = warp_status.lower()
                     warp_starting = bool(getattr(warp_manager, "_is_starting_now", False))
                     warp_recovering = bool(getattr(warp_manager, "_is_recovering_now", False))
                     warp_connected_flag = bool(getattr(warp_manager, "is_connected", False))
-                    warp_port_open = is_local_port_open(warp_port)
-                    warp_socks_ok = False
+                    if primary_backend_now == "opera":
+                        warp_port = 1371
+                        warp_port_open = is_local_port_open(1371)
+                        opm_now = globals().get("opera_proxy_manager")
+                        warp_socks_ok = bool(warp_port_open and opm_now and opm_now._is_http_proxy_alive(timeout=1.8))
+                    elif primary_backend_now == "tor":
+                        tm_now = get_tor_manager(create=False)
+                        warp_port = int(getattr(tm_now, "socks_port", 0) or nova_tor.SOCKS_PORT)
+                        warp_port_open = is_local_port_open(warp_port)
+                        warp_socks_ok = bool(warp_port_open and tor_route_ready())
+                    else:
+                        warp_port = int(getattr(warp_manager, "port", 1370))
+                        warp_port_open = is_local_port_open(warp_port)
+                        warp_socks_ok = False
 
-                    if warp_port_open:
-                        try:
-                            warp_socks_ok = bool(warp_manager._test_socks5_internet(warp_port, timeout=1.8))
-                        except:
-                            warp_socks_ok = False
-                        # Same rule as Opera's PATIENT_TUNNEL_PROBE_SEC: on a line filled by a bulk
-                        # download the 4 s probe through the tunnel misses while traffic still
-                        # flows. Only for a tunnel that answered within the window, so a dead one
-                        # is not slowed down for long.
-                        if (not warp_socks_ok) and warp_last_good_ts and (now - warp_last_good_ts) < WARP_PATIENT_PROBE_WINDOW_SEC:
+                        if warp_port_open:
                             try:
-                                warp_socks_ok = bool(warp_manager._test_socks5_internet(warp_port, timeout=WARP_PATIENT_PROBE_SEC))
+                                warp_socks_ok = bool(warp_manager._test_socks5_internet(warp_port, timeout=1.8))
                             except:
                                 warp_socks_ok = False
-                            if warp_socks_ok and IS_DEBUG_MODE:
-                                safe_trace(f"[RU] [Diag] Проба {warp_port} прошла только с запасом: канал загружен, не мёртв.")
+                            if (not warp_socks_ok) and warp_last_good_ts and (now - warp_last_good_ts) < WARP_PATIENT_PROBE_WINDOW_SEC:
+                                try:
+                                    warp_socks_ok = bool(warp_manager._test_socks5_internet(warp_port, timeout=WARP_PATIENT_PROBE_SEC))
+                                except:
+                                    warp_socks_ok = False
+                                if warp_socks_ok and IS_DEBUG_MODE:
+                                    safe_trace(f"[RU] [Diag] Проба {warp_port} прошла только с запасом: канал загружен, не мёртв.")
 
                     if warp_port_open and warp_socks_ok:
                         warp_bad_proxy_streak = 0
@@ -28137,7 +28747,17 @@ function FindProxyForURLEx(url, host) {{
                     # The secondary VPN slot may be served by Tor: then Opera is stopped on purpose
                     # (SecondaryVpnController) and must not be revived here, except for a trial.
                     secondary_ctl = globals().get("secondary_vpn_controller")
-                    opera_wanted = bool(secondary_ctl is None or secondary_ctl.opera_wanted())
+                    primary_uses_opera = bool(
+                        warp_manager
+                        and getattr(warp_manager, "active_backend", "") == "opera"
+                        and getattr(warp_manager, "is_connected", False)
+                    )
+                    opera_wanted = primary_uses_opera or bool(secondary_ctl is None or secondary_ctl.opera_wanted())
+                    secondary_is_off = bool(
+                        secondary_ctl is not None
+                        and secondary_ctl.running
+                        and secondary_ctl.serving_kind() == nova_vpn_slots.SECONDARY_OFF
+                    )
                     secondary_is_tor = bool(
                         secondary_ctl is not None
                         and secondary_ctl.running
@@ -28397,7 +29017,9 @@ function FindProxyForURLEx(url, host) {{
                                                profile_usable=profile_ready_now)
                         except Exception as e:
                             safe_trace(f"[VPN] secondary slot tick error: {e}")
-                    if secondary_is_tor:
+                    if secondary_is_off:
+                        secondary_usable = False
+                    elif secondary_is_tor:
                         secondary_usable = tor_ready_now
                     elif secondary_is_profile:
                         secondary_usable = profile_ready_now
@@ -28422,7 +29044,7 @@ function FindProxyForURLEx(url, host) {{
                     try:
                         # Opera's damper only: Tor readiness and a reserve profile's do not ripple,
                         # and Opera's counters say nothing about either.
-                        if not secondary_is_tor and not secondary_is_profile and hold_route(
+                        if not secondary_is_tor and not secondary_is_profile and not secondary_is_off and hold_route(
                             OPERA_HOLD,
                             bool(last_opera_port_state),
                             now,
@@ -31114,8 +31736,12 @@ function FindProxyForURLEx(url, host) {{
         try:
             main_geo = root.geometry()
             if log_window and tk.Toplevel.winfo_exists(log_window):
-                log_geo = log_window.geometry()
                 show_log = str(log_window.state()) == "normal"
+                if show_log:
+                    cand = str(log_window.geometry())
+                    parts = cand.split("+", 1)[0].split("-", 1)[0].split("x")
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[0]) >= 400 and int(parts[1]) >= 200:
+                        log_geo = cand
         except: pass
         
         # === VISUAL SPEEDUP: Hide windows immediately ===
@@ -31755,7 +32381,7 @@ function FindProxyForURLEx(url, host) {{
                 if len(self._image_cache) >= 8:
                     self._image_cache.pop(next(iter(self._image_cache)))
                 self._image_cache[key] = (
-                    create_round_rect_img(self.width, self.height, self.radius, color, alpha=0),
+                    create_round_rect_img(self.width, self.height, self.radius, color, alpha=1),
                     create_glow_img(self.width, self.height, self.radius, OUTLINE_ACCENT_COLOR))
             self.bg_image, self.outline_image = self._image_cache[key]
             self._sync_plate(color)
@@ -31786,6 +32412,10 @@ function FindProxyForURLEx(url, host) {{
                 self.canvas.itemconfig(self.outline_id, state="hidden" if lit else "normal")
                 self.canvas.itemconfig(self.text_id, fill=self.hover_fg, font=self.hover_font)
         def _on_leave(self, event):
+            if event is not None:
+                x1, y1, x2, y2 = self._plate_geometry()
+                if x1 < event.x < x2 and y1 < event.y < y2:
+                    return
             self.canvas.config(cursor="")
             glass_hover(False)
             self.canvas.itemconfig(self.outline_id, state="hidden")
@@ -32109,7 +32739,7 @@ function FindProxyForURLEx(url, host) {{
             w = max(1, int(round((x2 - x1) + self.padding_x * 2)))
             h = max(1, int(round((y2 - y1) + self.padding_y * 2)), round(32 * UI_SCALE))
             r = max(1, int(round(h / 2)))
-            self.bg_image = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+            self.bg_image = create_round_rect_img(w, h, r, self.bg_color, alpha=1)
 
             cx = x1 + (x2 - x1) / 2
             cy = y1 + (y2 - y1) / 2
@@ -32439,8 +33069,8 @@ function FindProxyForURLEx(url, host) {{
             pad = round(10 * scale)
 
             def add_button(cx, cy, w, tag_index):
-                fill = create_round_rect_img(w, bh, radius, self.bg_color, alpha=0)
-                line = create_round_rect_img(w, bh, radius, self.bg_color, alpha=0)
+                fill = create_round_rect_img(w, bh, radius, self.bg_color, alpha=1)
+                line = create_round_rect_img(w, bh, radius, self.bg_color, alpha=1)
                 self._plate_specs.append((("pillbtn", id(self), round(cx)),
                                           (cx - w / 2, cy - bh / 2, cx + w / 2, cy + bh / 2), radius))
                 images = (fill, line)
@@ -32514,24 +33144,24 @@ function FindProxyForURLEx(url, host) {{
             try:
                 if state == "pressed":
                     tint = get_lighter_hex(self.bg_color, 0.18)
-                    fill = create_round_rect_img(w, h, r, tint, alpha=0)
+                    fill = create_round_rect_img(w, h, r, tint, alpha=1)
                     line = create_round_outline_img(w, h, r, accent, thickness=2, alpha=255)
                     dx = dy = 1
                 elif state == "hover":
                     tint = get_lighter_hex(self.bg_color, 0.08)
-                    fill = create_round_rect_img(w, h, r, tint, alpha=0)
+                    fill = create_round_rect_img(w, h, r, tint, alpha=1)
                     lit = glass_hover(True, (part["cx"] - w / 2, self.y - h / 2, part["cx"] + w / 2,
                                              self.y + h / 2), r)
-                    line = (create_round_rect_img(w, h, r, tint, alpha=0) if lit
+                    line = (create_round_rect_img(w, h, r, tint, alpha=1) if lit
                             else create_glow_img(w, h, r, OUTLINE_ACCENT_COLOR))
                     dx = dy = 0
                 elif state == "flash":
-                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=1)
                     line = create_round_outline_img(w, h, r, get_lighter_hex(accent, 0.35), thickness=2, alpha=200)
                     dx = dy = 0
                 else:
-                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
-                    line = create_round_rect_img(w, h, r, self.bg_color, alpha=0)
+                    fill = create_round_rect_img(w, h, r, self.bg_color, alpha=1)
+                    line = create_round_rect_img(w, h, r, self.bg_color, alpha=1)
                     dx = dy = 0
                 self._button_images.extend((fill, line))
                 self.canvas.itemconfig(part["fill"], image=fill)
@@ -32786,12 +33416,12 @@ function FindProxyForURLEx(url, host) {{
             self.canvas.tag_bind(self.text_id, "<ButtonPress-1>", self._on_press)
             self.canvas.tag_bind(self.text_id, "<ButtonRelease-1>", self._on_release)
             self.canvas.tag_bind(self.text_id, "<Enter>", lambda e: self._set_hover(True))
-            self.canvas.tag_bind(self.text_id, "<Leave>", lambda e: self._set_hover(False))
+            self.canvas.tag_bind(self.text_id, "<Leave>", self._on_leave)
             if self.icon_id is not None:
                 self.canvas.tag_bind(self.icon_id, "<ButtonPress-1>", self._on_press)
                 self.canvas.tag_bind(self.icon_id, "<ButtonRelease-1>", self._on_release)
                 self.canvas.tag_bind(self.icon_id, "<Enter>", lambda e: self._set_hover(True))
-                self.canvas.tag_bind(self.icon_id, "<Leave>", lambda e: self._set_hover(False))
+                self.canvas.tag_bind(self.icon_id, "<Leave>", self._on_leave)
 
         def _on_press(self, event=None):
             self._pressed = True
@@ -32838,9 +33468,9 @@ function FindProxyForURLEx(url, host) {{
 
             bg_source = self.bg_color if self.bg_color is not None else SETTINGS_THEME["panel"]
             r = min(r, SETTINGS_THEME["radius"])
-            # The plate itself is matte glass drawn by the background scene (D51); this image only
-            # catches the pointer, and the hover halo replaces the old outline.
-            self.bg_image = create_round_rect_img(w, h, r, bg_source, alpha=0)
+            # The plate itself is matte glass drawn by the background scene (D51); alpha=1 keeps the
+            # whole plate hit-testable in Tk (alpha=0 pixels are invisible to pointer events).
+            self.bg_image = create_round_rect_img(w, h, r, bg_source, alpha=1)
             self.outline_image = create_glow_img(max(1, int(w)), max(1, int(h)), max(1, int(r)), OUTLINE_ACCENT_COLOR)
 
             cx = x1 + (x2 - x1) / 2
@@ -32865,11 +33495,11 @@ function FindProxyForURLEx(url, host) {{
             self.canvas.tag_bind(self.bg_id, "<ButtonPress-1>", self._on_press)
             self.canvas.tag_bind(self.bg_id, "<ButtonRelease-1>", self._on_release)
             self.canvas.tag_bind(self.bg_id, "<Enter>", lambda e: self._set_hover(True))
-            self.canvas.tag_bind(self.bg_id, "<Leave>", lambda e: self._set_hover(False))
+            self.canvas.tag_bind(self.bg_id, "<Leave>", self._on_leave)
             self.canvas.tag_bind(self.outline_id, "<ButtonPress-1>", self._on_press)
             self.canvas.tag_bind(self.outline_id, "<ButtonRelease-1>", self._on_release)
             self.canvas.tag_bind(self.outline_id, "<Enter>", lambda e: self._set_hover(True))
-            self.canvas.tag_bind(self.outline_id, "<Leave>", lambda e: self._set_hover(False))
+            self.canvas.tag_bind(self.outline_id, "<Leave>", self._on_leave)
 
         def _sync_plate(self):
             rect = getattr(self, "_plate_rect", None)
@@ -32898,6 +33528,13 @@ function FindProxyForURLEx(url, host) {{
                 box = self.canvas.bbox(self.text_id)
                 if box:
                     self.canvas.move(self.text_id, cx - (box[0] + box[2]) / 2, 0)
+
+        def _on_leave(self, event=None):
+            rect = getattr(self, "_plate_rect", None)
+            if event is not None and rect is not None:
+                if rect[0] < event.x < rect[2] and rect[1] < event.y < rect[3]:
+                    return
+            self._set_hover(False)
 
         def _set_hover(self, hovered):
             try:
@@ -33232,7 +33869,9 @@ function FindProxyForURLEx(url, host) {{
             state = {"main_geometry": geom}
             try:
                 if log_window and tk.Toplevel.winfo_exists(log_window) and log_window.state() == "normal":
-                    state["log_size"] = log_window.geometry()
+                    log_geo = str(log_window.geometry())
+                    if nova_desktop_ui.valid_log_geometry(log_geo):
+                        state["log_size"] = log_geo
             except:
                 pass
             save_window_state(**state)
@@ -33321,7 +33960,8 @@ function FindProxyForURLEx(url, host) {{
 
         main_scene = nova_desktop_ui.DesktopScene(
             main_canvas, APPEARANCE, CURRENT_VERSION, preferences_path=APPEARANCE_FILE,
-            on_error=lambda message: globals().get("log_print", print)(message))
+            on_error=lambda message: globals().get("log_print", print)(message),
+            selector_mode=True)
         main_scene.draw(w, h)
         main_fonts = nova_appearance.font_roles(APPEARANCE["theme"])
         initial_layout = nova_desktop_ui.main_layout(w, h, UI_SCALE)
@@ -33513,8 +34153,8 @@ function FindProxyForURLEx(url, host) {{
                     and new_secondary["mode"] not in (nova_vpn_slots.SECONDARY_OPERA,
                                                       nova_vpn_slots.SECONDARY_PROFILE))
                 or (new_secondary["mode"] == nova_vpn_slots.SECONDARY_PROFILE
-                    and (prev_secondary.get("profile_group") != new_secondary.get("profile_group")
-                         or prev_secondary.get("profile") != new_secondary.get("profile")))
+                    and nova_vpn_slots.secondary_profile_choice(prev_secondary)
+                    != nova_vpn_slots.secondary_profile_choice(new_secondary))
             )
 
             prev_sys = previous.get("system") or {}
@@ -33534,6 +34174,7 @@ function FindProxyForURLEx(url, host) {{
                 try:
                     ctl = get_secondary_vpn_controller()
                     labels = {
+                        nova_vpn_slots.SECONDARY_OFF: "Выкл",
                         nova_vpn_slots.SECONDARY_AUTO: "Авто",
                         nova_vpn_slots.SECONDARY_OPERA: f"Opera {new_secondary['opera_region']}",
                         nova_vpn_slots.SECONDARY_TOR: f"Tor ({new_secondary['tor_entry']})",
@@ -33545,6 +34186,13 @@ function FindProxyForURLEx(url, host) {{
                     ctl.apply_now("выбор изменён в настройках")
                 except Exception as e:
                     logger(f"[VPN] Ошибка применения дополнительного VPN: {e}")
+            elif routes_changed:
+                try:
+                    ctl = get_secondary_vpn_controller(create=False)
+                    if ctl is not None and ctl.running and ctl.mode == nova_vpn_slots.SECONDARY_AUTO:
+                        ctl.apply_now("маршруты изменены")
+                except Exception as e:
+                    logger(f"[VPN] Ошибка обновления дополнительного VPN: {e}")
 
             # 2. PAC + routing control plane (only if routes or the secondary VPN changed)
             if routes_changed or secondary_changed:
@@ -33925,27 +34573,28 @@ function FindProxyForURLEx(url, host) {{
                     slot_row,
                     text=row_label,
                     width=15,
-                    anchor="w",
+                    anchor="nw",
                     bg=SETTINGS_THEME["bg"],
                     fg=SETTINGS_THEME["text"],
                     font=(SETTINGS_THEME["font_family"], 9),
-                ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
+                ).pack(side="left", padx=(0, round(12 * UI_SCALE)), pady=(3, 0))
                 slot_pill_frame = tk.Frame(slot_row, bg=SETTINGS_THEME["bg"])
                 slot_pill_frame.pack(side="right", fill="x", expand=True)
-                # Six primary kinds and five secondary ones no longer fit at the width four did.
-                # The pills shrink instead of the window growing: the widest row in this window is
-                # the browser one (five pills at 62), and 62 x 6 would widen every other row with it.
-                pill_width = 62 if len(row_items) <= 4 else 52
-                for index, (item_key, item_label) in enumerate(row_items):
-                    btn = PopupPillButton(
-                        slot_pill_frame,
-                        item_label,
-                        command=lambda k=item_key, setter=row_setter: setter(k),
-                        width=pill_width,
-                        height=26,
-                    )
-                    btn.pack(side="left", padx=(0 if index == 0 else 4, 0))
-                    row_pills[item_key] = btn
+                cols = 4 if len(row_items) <= 8 else 5
+                pill_width = 58 if cols == 4 else 48
+                for row_idx in range(0, len(row_items), cols):
+                    line_frame = tk.Frame(slot_pill_frame, bg=SETTINGS_THEME["bg"])
+                    line_frame.pack(fill="x", pady=(0 if row_idx == 0 else 3, 0))
+                    for col_idx, (item_key, item_label) in enumerate(row_items[row_idx:row_idx + cols]):
+                        btn = PopupPillButton(
+                            line_frame,
+                            item_label,
+                            command=lambda k=item_key, setter=row_setter: setter(k),
+                            width=pill_width,
+                            height=24,
+                        )
+                        btn.pack(side="left", padx=(0 if col_idx == 0 else 4, 0))
+                        row_pills[item_key] = btn
             _refresh_primary_pills()
             _refresh_secondary_pills()
 
@@ -34072,22 +34721,17 @@ function FindProxyForURLEx(url, host) {{
                 system_settings["suppress_game_overlay"] = bool(game_overlay_state.get("enabled", False))
                 system_settings["ai_unlock"] = True
                 system_settings["vpn_autoconnect"] = bool(vpn_autoconnect_state.get("enabled", True))
-                secondary_mode, secondary_region = nova_vpn_slots.secondary_choice_for_pill(
+                secondary_mode, secondary_region, secondary_group = nova_vpn_slots.secondary_pill_target(
                     secondary_state.get("value"), get_secondary_vpn_choice(latest_settings))
                 secondary_profile_block = nova_vpn_slots.normalize_secondary_profile_block(
                     latest_settings.get(nova_vpn_slots.SECONDARY_PROFILE_KEY))
-                if secondary_state.get("value") == "nova":
-                    # The «Nova» pill is the profile mode narrowed to the built-in list (ring token).
-                    secondary_profile_block = {"group": nova_vpn_slots.RING_NOVA, "profile": ""}
-                elif (secondary_mode == nova_vpn_slots.SECONDARY_PROFILE
-                      and secondary_profile_block["group"] == nova_vpn_slots.RING_NOVA):
-                    secondary_profile_block = {"group": _default_reserve_profile_group(), "profile": ""}
-                if secondary_mode == nova_vpn_slots.SECONDARY_PROFILE and not secondary_profile_block["group"]:
-                    # The row's «Свой» pill names a kind, not a profile: the node or the group is
-                    # chosen in «Профили» or in the slot menu. Pressed with nothing chosen yet, it
-                    # takes the first imported group that has profiles, so the pill does something
-                    # instead of handing the slot an empty choice.
-                    secondary_profile_block = {"group": _default_reserve_profile_group(), "profile": ""}
+                if secondary_mode == nova_vpn_slots.SECONDARY_PROFILE:
+                    if secondary_group == nova_vpn_slots.RING_NOVA:
+                        secondary_profile_block = {"group": nova_vpn_slots.RING_NOVA, "profile": ""}
+                    elif secondary_group and secondary_group != secondary_profile_block.get("group"):
+                        secondary_profile_block = {"group": secondary_group, "profile": ""}
+                    elif not secondary_profile_block.get("group"):
+                        secondary_profile_block = {"group": _default_reserve_profile_group(), "profile": ""}
                 payload = {
                     "version": CURRENT_VERSION,
                     "opera_region": secondary_region,
@@ -34218,6 +34862,10 @@ function FindProxyForURLEx(url, host) {{
 
         def _describe_profile_selection(selection):
             sel = nova_profiles.normalize_selection(selection)
+            if sel["mode"] == nova_profiles.MODE_OPERA:
+                return f"Opera {sel.get('region', 'EU')}"
+            if sel["mode"] == nova_profiles.MODE_TOR:
+                return f"Tor ({sel.get('entry', 'auto')})"
             if sel["mode"] == nova_profiles.MODE_PROFILE:
                 return f"профиль «{sel.get('profile', '')}»"
             if sel["mode"] == nova_profiles.MODE_GROUP:
@@ -34227,21 +34875,21 @@ function FindProxyForURLEx(url, host) {{
 
         # -- the two VPN slots from the UI (settings rows and the indicator menus) -----------------
 
-        def _apply_primary_vpn_choice(kind, country="", source="меню", profile=""):
-            """Save the primary slot choice and switch at once when the core runs. Worker thread only.
-
-            `profile` pins one node of that kind's group — how an imported VLESS or Custom profile is
-            chosen from the slot menu, instead of only from «Профили».
-            """
+        def _apply_primary_vpn_choice(kind, country="", source="меню", profile="", port=None, region="", entry=""):
+            """Save the primary slot choice and switch at once when the core runs. Worker thread only."""
             logger = globals().get("log_print", print)
-            selection = nova_vpn_slots.selection_for_primary(kind, country, profile)
+            selection = nova_vpn_slots.selection_for_primary(kind, country, profile, port, region, entry)
             try:
                 saved_selection = nova_profiles.save_selection(get_base_dir(), selection)
             except OSError as e:
                 logger(f"[VPN] Не удалось сохранить основной VPN: {e}")
                 return False
             name = nova_vpn_slots.PRIMARY_MENU_LABELS.get(kind, kind)
-            if saved_selection.get("country"):
+            if saved_selection.get("mode") == nova_profiles.MODE_OPERA:
+                name = f"Opera {saved_selection.get('region', 'EU')}"
+            elif saved_selection.get("mode") == nova_profiles.MODE_TOR:
+                name = f"Tor ({saved_selection.get('entry', 'auto')})"
+            elif saved_selection.get("country"):
                 name = f"{name} {saved_selection['country']}"
             elif saved_selection.get("profile"):
                 name = f"{name}: {nova_profiles.split_profile_id(saved_selection['profile'])[1]}"
@@ -34263,7 +34911,7 @@ function FindProxyForURLEx(url, host) {{
             return nova_profiles.GROUP_CUSTOM
 
         def _apply_secondary_vpn_choice(mode, region=None, entry=None, source="меню",
-                                        profile_group=None, profile_id=None):
+                                        profile_group=None, profile_id=None, country="", port=None):
             """Save the secondary slot choice through apply_routing_settings_live. Worker thread only.
 
             `profile_group` / `profile_id` name the imported profile that serves the reserve when the
@@ -34276,7 +34924,8 @@ function FindProxyForURLEx(url, host) {{
                 payload["secondary"] = {"mode": nova_vpn_slots.normalize_secondary_mode(mode)}
                 if profile_group is not None or profile_id is not None:
                     payload[nova_vpn_slots.SECONDARY_PROFILE_KEY] = nova_vpn_slots.normalize_secondary_profile_block(
-                        {"group": profile_group or "", "profile": profile_id or ""})
+                        {"group": profile_group or "", "profile": profile_id or "",
+                         "country": country, "port": port})
                 if region:
                     payload["opera_region"] = nova_vpn_slots.normalize_opera_region(region)
                 if entry is not None:
@@ -34354,22 +35003,18 @@ function FindProxyForURLEx(url, host) {{
                 if data["primary"].get("kind") == nova_vpn_slots.PRIMARY_VLESS:
                     data["primary"]["kind"] = nova_vpn_slots.PRIMARY_CUSTOM
             with contextlib.suppress(Exception):
-                data["countries"] = nova_vpn_slots.order_countries(
-                    nova_profiles.proton_countries(nova_profiles.list_profiles(base)))
+                records = nova_profiles.list_profiles(base)
+                data["countries"] = nova_vpn_slots.order_countries(nova_profiles.proton_countries(records))
+                data["proton_rows"] = [(r["id"], r["name"]) for r in records
+                                       if r.get("group") == nova_profiles.GROUP_PROTON and r.get("valid")]
             with contextlib.suppress(Exception):
                 data["imported"] = _imported_profile_menu_data(
                     base, chosen_ids=(data["primary"].get("profile") or "",
                                       data["secondary"].get("profile") or ""))
-            with contextlib.suppress(Exception):
-                by_country = {}
-                for record in nova_profiles.list_profiles(base):
-                    country = nova_profiles.record_country(record)
-                    if country and record.get("valid") and record.get("id"):
-                        by_country.setdefault(country, str(record["id"]))
-                data["proton_by_country"] = by_country
             jobs = globals().get("profile_jobs")
             with contextlib.suppress(Exception):
                 data["reissue_busy"] = bool(jobs is not None and jobs._pipeline_lock.locked())
+                data["proton_busy"] = bool(jobs is not None and jobs.status().get("proton", {}).get("running"))
             return data
 
         vpn_popup_cache = {}
@@ -34489,13 +35134,66 @@ function FindProxyForURLEx(url, host) {{
             entry.focus_set()
             return top
 
+        def _proton_vpn_menu(parent, data, var, prefix, choice, title, on_pick):
+            menu = nova_desktop_ui.ThemedMenu(parent, **_vpn_menu_options())
+            country = choice.get("country") or ""
+            profile = choice.get("profile") or ""
+            port = nova_vpn_slots.normalize_proton_port(choice.get("port"))
+            countries = list(data.get("countries") or ())
+            rows = list(data.get("proton_rows") or ())
+            for code in ["", *countries]:
+                menu.add_radiobutton(
+                    label=code or "Любая страна (ближайшая)", variable=var, value=f"{prefix}{code}",
+                    command=lambda c=code: on_pick(c, "", port),
+                )
+            menu.add_separator()
+            if profile:
+                menu.add_radiobutton(
+                    label=nova_profiles.split_profile_id(profile)[1],
+                    variable=var, value=f"{prefix}{profile}", state="disabled",
+                )
+            menu.add_command(
+                label="Выбрать профиль…",
+                state="normal" if rows else "disabled",
+                command=lambda: _show_imported_profile_picker(
+                    title, rows, profile, lambda pid: on_pick("", pid, port),
+                    root.winfo_pointerx(), root.winfo_pointery(),
+                ),
+            )
+            port_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
+            port_var = tk.IntVar(value=port or 0)
+            port_menu.add_radiobutton(
+                label="Авто (51820…)", variable=port_var, value=0,
+                command=lambda: on_pick(country, profile, None),
+            )
+            port_menu.add_separator()
+            for number in nova_proton.PORTS:
+                port_menu.add_radiobutton(
+                    label=str(number), variable=port_var, value=number,
+                    command=lambda value=number: on_pick(country, profile, value),
+                )
+            port_menu._nova_var = port_var
+            menu.add_cascade(label=(f"Порт · {port}" if port else "Порт · Авто"), menu=port_menu)
+            menu.add_separator()
+            busy = data.get("proton_busy") or data.get("reissue_busy")
+            menu.add_command(
+                label="Профили Proton выпускаются…" if busy else "Обновить профили Proton",
+                state="disabled" if busy else "normal",
+                command=lambda: get_profile_jobs().issue_proton(force=True, interactive=True),
+            )
+            return menu
+
         def _show_primary_vpn_menu(data, x_root, y_root):
             if _cached_vpn_menu("primary", data, x_root, y_root):
                 return
             primary = data.get("primary") or {}
             kind = primary.get("kind") or nova_vpn_slots.PRIMARY_AUTO
             if kind == nova_vpn_slots.PRIMARY_PROTON:
-                current = f"{kind}:{primary.get('country') or ''}"
+                current = f"{kind}:{primary.get('profile') or primary.get('country') or ''}"
+            elif kind == nova_vpn_slots.PRIMARY_OPERA:
+                current = f"{kind}:{primary.get('region') or 'EU'}"
+            elif kind == nova_vpn_slots.PRIMARY_TOR:
+                current = f"{kind}:{primary.get('entry') or 'auto'}"
             elif kind in nova_vpn_slots.PRIMARY_IMPORTED_CHOICES:
                 current = f"{kind}:{primary.get('profile') or ''}"
             else:
@@ -34504,32 +35202,46 @@ function FindProxyForURLEx(url, host) {{
             menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
             menu.add_command(label="Основной VPN", state="disabled")
             menu.add_separator()
-            # The order is the «Авто» order (owner 2026-11-14): CF AWG > MASQUE > Proton > Custom. «Nova» is
-            # not here: the built-in list serves the secondary slot.
-            for choice in (nova_vpn_slots.PRIMARY_AUTO, nova_vpn_slots.PRIMARY_CF_AWG,
-                           nova_vpn_slots.PRIMARY_CF_MASQUE):
+            menu.add_radiobutton(
+                label=nova_vpn_slots.PRIMARY_MENU_LABELS[nova_vpn_slots.PRIMARY_AUTO],
+                variable=var, value=nova_vpn_slots.PRIMARY_AUTO,
+                command=lambda: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", nova_vpn_slots.PRIMARY_AUTO, "", "меню"),
+            )
+            proton_kind = nova_vpn_slots.PRIMARY_PROTON
+            proton_menu = _proton_vpn_menu(
+                menu, data, var, f"{proton_kind}:", primary if kind == proton_kind else {},
+                "Основной VPN — Proton",
+                lambda country, profile, port: _run_ui_worker(
+                    _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", proton_kind, country, "меню", profile, port,
+                ),
+            )
+            menu.add_cascade(label=nova_vpn_slots.PRIMARY_MENU_LABELS[nova_vpn_slots.PRIMARY_PROTON], menu=proton_menu)
+            menu.add_radiobutton(
+                label=nova_vpn_slots.PRIMARY_MENU_LABELS[nova_vpn_slots.PRIMARY_NOVA],
+                variable=var, value=nova_vpn_slots.PRIMARY_NOVA,
+                command=lambda: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", nova_vpn_slots.PRIMARY_NOVA, "", "меню"),
+            )
+            for choice in (nova_vpn_slots.PRIMARY_CF_AWG, nova_vpn_slots.PRIMARY_CF_MASQUE):
                 menu.add_radiobutton(
                     label=nova_vpn_slots.PRIMARY_MENU_LABELS[choice], variable=var, value=choice,
                     command=lambda c=choice: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", c, "", "меню"),
                 )
-            proton_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
-            proton_menu.add_radiobutton(
-                label="Любая страна (ближайшая)", variable=var, value=f"{nova_vpn_slots.PRIMARY_PROTON}:",
-                command=lambda: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
-                                               nova_vpn_slots.PRIMARY_PROTON, "", "меню"),
-            )
-            countries = list(data.get("countries") or [])
-            if countries:
-                proton_menu.add_separator()
-            for code in countries:
-                proton_menu.add_radiobutton(
-                    label=code, variable=var, value=f"{nova_vpn_slots.PRIMARY_PROTON}:{code}",
-                    command=lambda c=code: _run_ui_worker(_apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
-                                                          nova_vpn_slots.PRIMARY_PROTON, c, "меню"),
+            opera_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
+            for reg in nova_vpn_slots.OPERA_REGIONS:
+                opera_menu.add_radiobutton(
+                    label=f"Opera {reg}", variable=var, value=f"{nova_vpn_slots.PRIMARY_OPERA}:{reg}",
+                    command=lambda r=reg: _run_ui_worker(
+                        _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", nova_vpn_slots.PRIMARY_OPERA, "", "меню", "", None, r, ""),
                 )
-            if not countries:
-                proton_menu.add_command(label="Профилей Proton ещё нет — выпустятся сами", state="disabled")
-            menu.add_cascade(label=nova_vpn_slots.PRIMARY_MENU_LABELS[nova_vpn_slots.PRIMARY_PROTON], menu=proton_menu)
+            menu.add_cascade(label="Opera", menu=opera_menu)
+            p_tor_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
+            for ek, el in nova_vpn_slots.TOR_ENTRIES:
+                p_tor_menu.add_radiobutton(
+                    label=el, variable=var, value=f"{nova_vpn_slots.PRIMARY_TOR}:{ek}",
+                    command=lambda e=ek: _run_ui_worker(
+                        _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", nova_vpn_slots.PRIMARY_TOR, "", "меню", "", None, "", e),
+                )
+            menu.add_cascade(label="Tor", menu=p_tor_menu)
             imported = data.get("imported") or {}
             for group_name, imported_kind in ((nova_profiles.GROUP_CUSTOM, nova_vpn_slots.PRIMARY_CUSTOM),):
                 info = imported.get(group_name) or {}
@@ -34566,7 +35278,8 @@ function FindProxyForURLEx(url, host) {{
                                 x_root, y_root),
                     )
                 menu.add_cascade(label=nova_vpn_slots.PRIMARY_MENU_LABELS[imported_kind], menu=sub)
-            if primary.get("profile") and kind not in nova_vpn_slots.PRIMARY_IMPORTED_CHOICES:
+            if (primary.get("profile") and kind != nova_vpn_slots.PRIMARY_PROTON
+                    and kind not in nova_vpn_slots.PRIMARY_IMPORTED_CHOICES):
                 menu.add_separator()
                 menu.add_radiobutton(label=f"Профиль «{nova_profiles.split_profile_id(primary['profile'])[1]}»",
                                      variable=var, value=current, state="disabled")
@@ -34586,12 +35299,18 @@ function FindProxyForURLEx(url, host) {{
                 return
             choice = data.get("secondary") or {}
             mode = choice.get("mode") or nova_vpn_slots.SECONDARY_AUTO
-            if mode == nova_vpn_slots.SECONDARY_OPERA:
+            if mode == nova_vpn_slots.SECONDARY_OFF:
+                current = "off"
+            elif mode == nova_vpn_slots.SECONDARY_OPERA:
                 current = f"opera:{choice.get('opera_region') or 'EU'}"
             elif mode == nova_vpn_slots.SECONDARY_TOR:
                 current = f"tor:{choice.get('tor_entry') or 'auto'}"
             elif mode == nova_vpn_slots.SECONDARY_PROFILE:
-                current = f"profile:{choice.get('profile') or choice.get('profile_group') or ''}"
+                group = choice.get("profile_group") or ""
+                if group == nova_profiles.GROUP_PROTON:
+                    current = f"proton:{choice.get('profile') or choice.get('country') or ''}"
+                else:
+                    current = f"profile:{choice.get('profile') or group}"
             else:
                 current = "auto"
             var = tk.StringVar(value=current)
@@ -34599,9 +35318,20 @@ function FindProxyForURLEx(url, host) {{
             menu.add_command(label="Дополнительный VPN", state="disabled")
             menu.add_separator()
             menu.add_radiobutton(
+                label="Выкл", variable=var, value="off",
+                command=lambda: _run_ui_worker(_apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                                               nova_vpn_slots.SECONDARY_OFF, None, None, "меню"),
+            )
+            menu.add_radiobutton(
                 label="Авто", variable=var, value="auto",
                 command=lambda: _run_ui_worker(_apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
                                                nova_vpn_slots.SECONDARY_AUTO, None, None, "меню"),
+            )
+            menu.add_radiobutton(
+                label="WARP (CF AWG)", variable=var, value=f"profile:{nova_profiles.GROUP_CLOUDFLARE}",
+                command=lambda: _run_ui_worker(
+                    _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                    nova_vpn_slots.SECONDARY_PROFILE, None, None, "меню", nova_profiles.GROUP_CLOUDFLARE, ""),
             )
             # The order is the secondary «Авто» order (owner 2026-11-14): Nova > Opera > Proton > Custom > Tor.
             menu.add_radiobutton(
@@ -34617,25 +35347,14 @@ function FindProxyForURLEx(url, host) {{
                                                             nova_vpn_slots.SECONDARY_OPERA, r, None, "меню"),
                 )
             proton_group = nova_profiles.GROUP_PROTON
-            proton_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
-            proton_menu.add_radiobutton(
-                label="Любая страна (ближайшая)", variable=var, value=f"profile:{proton_group}",
-                command=lambda: _run_ui_worker(
-                    _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
-                    nova_vpn_slots.SECONDARY_PROFILE, None, None, "меню", proton_group, ""),
+            proton_menu = _proton_vpn_menu(
+                menu, data, var, "proton:", choice if choice.get("profile_group") == proton_group else {},
+                "Дополнительный VPN — Proton",
+                lambda country, profile, port: _run_ui_worker(
+                    _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice", nova_vpn_slots.SECONDARY_PROFILE,
+                    None, None, "меню", proton_group, profile, country, port,
+                ),
             )
-            proton_by_country = data.get("proton_by_country") or {}
-            if proton_by_country:
-                proton_menu.add_separator()
-            for code in nova_vpn_slots.order_countries(proton_by_country):
-                proton_menu.add_radiobutton(
-                    label=code, variable=var, value=f"profile:{proton_by_country[code]}",
-                    command=lambda pid=proton_by_country[code]: _run_ui_worker(
-                        _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
-                        nova_vpn_slots.SECONDARY_PROFILE, None, None, "меню", proton_group, pid),
-                )
-            if not proton_by_country:
-                proton_menu.add_command(label="Профилей Proton ещё нет — выпустятся сами", state="disabled")
             menu.add_cascade(label="Proton", menu=proton_menu)
             imported = data.get("imported") or {}
             own_menu = nova_desktop_ui.ThemedMenu(menu, **_vpn_menu_options())
@@ -34746,6 +35465,155 @@ function FindProxyForURLEx(url, host) {{
                     _show_secondary_vpn_menu(data, x_root, y_root)
 
             ui_jobs.submit(_gather_vpn_menu_data, _show, "NovaVpnMenuData")
+
+        def open_vpn_server_picker(slot_key, kind, x_root, y_root):
+            """Contextual «Сервер ▾» / «Серверы (N) ▾» / «Выбрать (N) ▾» picker, ranked off the Tk thread."""
+            slot_title = "Основной VPN" if slot_key == "primary" else "Дополнительный VPN"
+
+            def _gather():
+                base = get_base_dir()
+                records = nova_profiles.list_profiles(base)
+                stats = nova_profiles.load_stats(base)
+                primary = nova_vpn_slots.primary_choice_from_selection(nova_profiles.load_selection(base))
+                secondary = get_secondary_vpn_choice()
+                choice = primary if slot_key == "primary" else secondary
+                current_id = str(choice.get("profile") or "")
+                current_country = str(choice.get("country") or "").upper()
+                current_port = nova_vpn_slots.normalize_proton_port(choice.get("port"))
+                if kind == nova_vpn_slots.PRIMARY_PROTON:
+                    sel = {"version": 1, "mode": nova_profiles.MODE_GROUP, "group": nova_profiles.GROUP_PROTON}
+                    plan = nova_profiles.build_attempt_plan(records, sel, stats=stats)
+                    rows = []
+                    for attempt in plan:
+                        rec = attempt.get("profile") if isinstance(attempt, dict) else None
+                        if isinstance(rec, dict) and rec.get("id"):
+                            rows.append((str(rec["id"]), str(rec.get("name") or rec["id"])))
+                    if current_country:
+                        same_cc = [r for r in rows if nova_vpn_slots.proton_country_of(r[1]) == current_country]
+                        other_cc = [r for r in rows if nova_vpn_slots.proton_country_of(r[1]) != current_country]
+                        rows = same_cc + other_cc
+                    rows = [("", "Авто (любой сервер)")] + rows
+                    title = f"{slot_title} — Proton"
+                elif kind == nova_vpn_slots.PRIMARY_NOVA:
+                    sel = {
+                        "version": 1,
+                        "mode": nova_profiles.MODE_GROUP,
+                        "group": nova_profiles.GROUP_CUSTOM,
+                        "subscription": nova_vpn_slots.NOVA_LIST_SUBSCRIPTION,
+                    }
+                    plan = nova_profiles.build_attempt_plan(records, sel, stats=stats)
+                    rows = [("", "Авто (быстрейший сервер)")]
+                    for attempt in plan:
+                        rec = attempt.get("profile") if isinstance(attempt, dict) else None
+                        if isinstance(rec, dict) and rec.get("id"):
+                            rows.append((str(rec["id"]), str(rec.get("name") or rec["id"])))
+                    title = f"{slot_title} — Nova"
+                else:
+                    sel = {"version": 1, "mode": nova_profiles.MODE_GROUP, "group": nova_profiles.GROUP_CUSTOM}
+                    plan = nova_profiles.build_attempt_plan(records, sel, stats=stats)
+                    rows = [("", "Авто (любой профиль)")]
+                    for attempt in plan:
+                        rec = attempt.get("profile") if isinstance(attempt, dict) else None
+                        if isinstance(rec, dict) and rec.get("id"):
+                            rows.append((str(rec["id"]), str(rec.get("name") or rec["id"])))
+                    title = f"{slot_title} — Custom"
+                return title, rows, current_id, current_country, current_port
+
+            def _show(result, error):
+                if error is not None:
+                    log_print(f"[UI] Не удалось подготовить список серверов: {error}")
+                    return
+                title, rows, current_id, current_country, current_port = result
+
+                def _on_pick(pid):
+                    if slot_key == "primary":
+                        if kind == nova_vpn_slots.PRIMARY_PROTON:
+                            _run_ui_worker(
+                                _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
+                                nova_vpn_slots.PRIMARY_PROTON, ("" if pid else current_country),
+                                "главное окно", pid, current_port,
+                            )
+                        elif kind == nova_vpn_slots.PRIMARY_NOVA:
+                            _run_ui_worker(
+                                _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
+                                nova_vpn_slots.PRIMARY_NOVA, "", "главное окно", pid,
+                            )
+                        else:
+                            _run_ui_worker(
+                                _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch",
+                                nova_vpn_slots.PRIMARY_CUSTOM, "", "главное окно", pid,
+                            )
+                    else:
+                        if kind == nova_vpn_slots.PRIMARY_PROTON:
+                            _run_ui_worker(
+                                _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                                nova_vpn_slots.SECONDARY_PROFILE, None, None, "главное окно",
+                                nova_profiles.GROUP_PROTON, pid, ("" if pid else current_country), current_port,
+                            )
+                        elif kind == nova_vpn_slots.PRIMARY_NOVA:
+                            _run_ui_worker(
+                                _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                                nova_vpn_slots.SECONDARY_PROFILE, None, None, "главное окно",
+                                nova_vpn_slots.RING_NOVA, pid,
+                            )
+                        else:
+                            _run_ui_worker(
+                                _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice",
+                                nova_vpn_slots.SECONDARY_PROFILE, None, None, "главное окно",
+                                nova_profiles.GROUP_CUSTOM, pid,
+                            )
+
+                _show_imported_profile_picker(title, rows, current_id, _on_pick, x_root, y_root)
+
+            ui_jobs.submit(_gather, _show, "NovaVpnServerPicker")
+
+        def open_proton_port_menu(slot_key, x_root, y_root):
+            """Popup menu for Proton port selection: Auto (51820…) or an explicit port."""
+            if slot_key == "primary":
+                cur = nova_vpn_slots.primary_choice_from_selection(nova_profiles.load_selection(get_base_dir()))
+                country = str(cur.get("country") or "")
+                profile = str(cur.get("profile") or "")
+                port = nova_vpn_slots.normalize_proton_port(cur.get("port"))
+            else:
+                cur = get_secondary_vpn_choice()
+                country = str(cur.get("country") or "")
+                profile = str(cur.get("profile") or "")
+                port = nova_vpn_slots.normalize_proton_port(cur.get("port"))
+
+            def _apply_port(new_port):
+                norm_port = nova_vpn_slots.normalize_proton_port(new_port)
+                if slot_key == "primary":
+                    region_indicator_pill._trigger_primary(
+                        kind=nova_vpn_slots.PRIMARY_PROTON,
+                        country=country,
+                        profile=profile,
+                        port=norm_port,
+                    )
+                else:
+                    region_indicator_pill._trigger_secondary(
+                        chip_key=nova_vpn_slots.PRIMARY_PROTON,
+                        country=country,
+                        profile_id=profile,
+                        port=norm_port,
+                    )
+
+            menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
+            port_var = tk.IntVar(value=port or 0)
+            menu.add_command(label="Порт Proton", state="disabled")
+            menu.add_separator()
+            menu.add_radiobutton(
+                label="Авто (51820…)", variable=port_var, value=0,
+                command=lambda: _apply_port(None),
+            )
+            menu.add_separator()
+            for number in nova_proton.PORTS:
+                menu.add_radiobutton(
+                    label=str(number), variable=port_var, value=number,
+                    command=lambda value=number: _apply_port(value),
+                )
+            menu._nova_var = port_var
+            _remember_vpn_menu(f"proton_port_{slot_key}", (port, APPEARANCE["theme"]), menu)
+            _popup_vpn_menu(menu, x_root, y_root)
 
         def _route_browsers_through_tor_worker(enable, tor_entry=None):
             """Browser row <-> "tor" through apply_routing_settings_live: one path for PAC and Tor."""
@@ -35010,22 +35878,25 @@ function FindProxyForURLEx(url, host) {{
         INDICATOR_DNS_AI = ((0.0, "#86b84e"), (0.5, "#5fae55"), (1.0, "#3f9a6a"))
         INDICATOR_PENDING = "#777777"
 
-        region_indicator_pill = CanvasRegionPill(
+        region_indicator_pill = nova_vpn_selector_ui.CanvasVpnSelector(
             main_canvas,
-            initial_layout["slot_x"],
-            initial_layout["slot_y"],
-            main_fonts["body"],
-            anchor="sw",
-            bg_color=log_bg,
+            initial_layout["selector_rect"],
+            SETTINGS_THEME,
+            main_fonts,
+            scale=UI_SCALE,
+            scene=main_scene,
+            on_select_primary=lambda kind, country="", profile="", port=None, region="", entry="": _run_ui_worker(
+                _apply_primary_vpn_choice, "NovaPrimaryVpnSwitch", kind, country, "главное окно", profile, port, region, entry),
+            on_select_secondary=lambda mode, region=None, entry=None, profile_group=None, profile_id=None, country="", port=None: _run_ui_worker(
+                _apply_secondary_vpn_choice, "NovaSecondaryVpnChoice", mode, region, entry, "главное окно", profile_group, profile_id, country, port),
+            on_menu=open_vpn_slot_menu,
+            on_nova_scan=lambda: kick_nova_list_scan("нажата «Nova»"),
+            on_proton_refresh=lambda: _run_ui_worker(lambda: get_profile_jobs().issue_proton(force=True, interactive=True), "NovaProtonRefresh"),
+            on_open_profiles=toggle_profiles_window_ui,
+            on_pick_server=open_vpn_server_picker,
+            on_proton_port_menu=open_proton_port_menu,
         )
-        region_indicator_pill.slot_width = initial_layout["slot_width"]
-        region_indicator_pill.button_width = initial_layout["slot_button_w"]
-        region_indicator_pill.button_centers = initial_layout["slot_button_centers"]
-        region_indicator_pill.next_centers = initial_layout["slot_next_centers"]
-        region_indicator_pill.next_width = initial_layout["slot_next_w"]
         region_indicator_pill.set_regions([])
-        # Сегменты «основной» и «дополнительный» кликабельны: меню быстрого переключения.
-        region_indicator_pill.set_click_handler(open_vpn_slot_menu)
 
         next_profile_state = {"primary": False, "secondary": False}
 
@@ -35067,8 +35938,8 @@ function FindProxyForURLEx(url, host) {{
                 return ""
             result = ctl.next_now()
             if result == "end":
-                ring = (nova_profiles.GROUP_CLOUDFLARE, nova_profiles.GROUP_MASQUE,
-                        nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CUSTOM)
+                ring = (nova_profiles.GROUP_PROTON, nova_profiles.GROUP_CLOUDFLARE,
+                        nova_profiles.GROUP_MASQUE, nova_profiles.GROUP_CUSTOM)
                 here = str(ctl.profile_runner().status().get("group") or "")
                 here = nova_profiles.GROUP_CUSTOM if here == nova_profiles.GROUP_VLESS else here
                 valid = [r for r in nova_profiles.list_profiles(get_base_dir()) if r.get("valid")]
@@ -35094,133 +35965,6 @@ function FindProxyForURLEx(url, host) {{
         region_indicator_pill.set_next_handler(_switch_to_next_profile)
         indicator_log_state = {"shown": None}
 
-        # Строкой выше регионов: DNS-AI зелёным градиентом листвы dns-ai.ru значит,
-        # что системный резолвер - это он и правила NRPT не нужны вовсе. Серый -
-        # подмену делает Nova своим каскадом. Пусто - ни того, ни другого.
-        dns_ai_indicator_pill = CanvasRegionPill(
-            main_canvas,
-            w - initial_layout["slot_x"],
-            initial_layout["route_heading_y"],
-            main_fonts["caption"],
-            anchor="e",
-            bg_color=log_bg,
-        )
-        dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", SETTINGS_THEME["muted"], "dns_ai")])
-        dns_ai_install_state = {"busy": False, "menu": None}
-
-        def _install_dns_ai():
-            if dns_ai_install_state["busy"]:
-                return
-            dns_ai_install_state["busy"] = True
-            log_print("[DNS-AI] Настройка шифрованного DNS Windows 11…")
-
-            def _work():
-                # Адреса cf./ru. - это адреса CDN: они плавают, поэтому берутся сейчас и проверяются запросом.
-                plan = nova_dns_ai.current_install_plan()
-                result = nova_dns_ai.install_system_dns(snapshot_path=dns_ai_restore_path(), plan=plan)
-                try:
-                    refresh_nrpt_for_system_dns(log_print)
-                except Exception as error:
-                    log_print(f"[DNS-AI] DNS установлен, но правила Nova не обновились: {error}")
-                return result
-
-            def _done(value, error):
-                dns_ai_install_state["busy"] = False
-                if error is not None:
-                    log_print(f"[DNS-AI] Установка не завершена: {error}")
-                    messagebox.showerror("DNS-AI", str(error), parent=root)
-                    return
-                dns_ai_watch_state["next_check_ts"] = 0.0
-                apply_dns_ai_indicator_state(True, False, True)
-                log_print("[DNS-AI] В Windows настроен DNS over HTTPS без открытого DNS.")
-
-            ui_jobs.submit(_work, _done, "NovaDnsAiInstall")
-
-        def _takeover_dns_ai():
-            """DNS-AI в Windows поставлен не Nova (вручную или прежней версией): Nova сама возвращает адаптеры на
-            автоматический DNS и ставит каскад заново, чтобы знать «до» и уметь вернуть. При сбое прежние адреса
-            DNS-AI возвращаются."""
-            if dns_ai_install_state["busy"]:
-                return
-            dns_ai_install_state["busy"] = True
-
-            def _work():
-                if not nova_dns_ai.external_dns_ai_in_use(dns_ai_restore_path()):
-                    return "skip"
-                log_print("[DNS-AI] DNS-AI в Windows поставлен не Nova: сбрасываю DNS на автоматический и ставлю заново…")
-                plan = nova_dns_ai.current_install_plan()
-                nova_dns_ai.takeover_system_dns(dns_ai_restore_path(), plan=plan)
-                try:
-                    refresh_nrpt_for_system_dns(log_print)
-                except Exception as error:
-                    log_print(f"[DNS-AI] DNS установлен, но правила Nova не обновились: {error}")
-                return "done"
-
-            def _done(value, error):
-                dns_ai_install_state["busy"] = False
-                if error is not None:
-                    log_print(f"[DNS-AI] Установка не завершена: {error}")
-                    messagebox.showerror("DNS-AI", str(error), parent=root)
-                    return
-                if value == "skip":
-                    log_print("[DNS-AI] Работа через DNS-AI: система уже его использует (настроено не Nova, адреса не мои — не меняю).")
-                    return
-                dns_ai_watch_state["next_check_ts"] = 0.0
-                apply_dns_ai_indicator_state(True, False, True)
-                log_print("[DNS-AI] В Windows настроен DNS over HTTPS без открытого DNS; прежний DNS сохранён, "
-                          "«Системный DNS» вернёт его.")
-
-            ui_jobs.submit(_work, _done, "NovaDnsAiTakeover")
-
-        def _restore_system_dns():
-            if dns_ai_install_state["busy"]:
-                return
-            dns_ai_install_state["busy"] = True
-            log_print("[DNS-AI] Возвращаем прежний системный DNS…")
-
-            def _work():
-                result = nova_dns_ai.restore_system_dns(dns_ai_restore_path())
-                try:
-                    refresh_nrpt_for_system_dns(log_print)
-                except Exception as error:
-                    log_print(f"[DNS-AI] DNS возвращён, но правила Nova не обновились: {error}")
-                return result
-
-            def _done(value, error):
-                dns_ai_install_state["busy"] = False
-                if error is not None:
-                    log_print(f"[DNS-AI] DNS не возвращён: {error}")
-                    messagebox.showerror("DNS-AI", str(error), parent=root)
-                    return
-                dns_ai_watch_state["next_check_ts"] = 0.0
-                log_print("[DNS-AI] Системный DNS возвращён как был до DNS-AI.")
-
-            ui_jobs.submit(_work, _done, "NovaDnsAiRestore")
-
-        def _choose_dns_ai(choice):
-            """Явный выбор пользователя: он сохраняется и дальше сильнее того, что стоит в системе."""
-            settings = load_routing_settings()
-            settings.setdefault("system", {})["dns_ai_choice"] = choice
-            save_routing_settings(settings)
-            installed = bool(_nrpt_state.get("system_dns_ai"))
-            if choice == "dns_ai":
-                if installed and not nova_dns_ai.has_restore_snapshot(dns_ai_restore_path()):
-                    _takeover_dns_ai()
-                elif installed:
-                    log_print("[DNS-AI] Работа через DNS-AI: система уже его использует.")
-                elif nova_dns_ai.is_windows_11():
-                    _install_dns_ai()
-                else:
-                    log_print("[DNS-AI] Выбрано DNS-AI. Установка DoH доступна в Windows 11; поставьте клиент DNS-AI сами.")
-            else:
-                if installed and nova_dns_ai.has_restore_snapshot(dns_ai_restore_path()):
-                    _restore_system_dns()
-                elif installed:
-                    log_print("[DNS-AI] Выбран системный DNS. DNS-AI настроен не Nova, адреса в Windows не меняю; "
-                              "Nova больше не перехватывает его трафик.")
-                else:
-                    log_print("[DNS-AI] Выбран системный DNS.")
-
         def _sync_dns_ai_entrance():
             """Применить сохранённый выбор входа; ru сбрасывается на "auto" (следующий вход каскада),
             если ссылки больше нет или её не приняли/отозвали."""
@@ -35235,127 +35979,6 @@ function FindProxyForURLEx(url, host) {{
                 choice = "auto"
             nova_dns_ai.set_preferred_entrance(choice)
             return choice
-
-        def _push_dns_ai_entrance_to_windows():
-            """Порядок серверов в Windows следует выбору входа - только там, где DNS-AI ставила сама Nova."""
-            if not (get_dns_ai_effective_choice() == "dns_ai"
-                    and nova_dns_ai.has_restore_snapshot(dns_ai_restore_path())):
-                return
-
-            def _work():
-                return nova_dns_ai.refresh_system_dns(dns_ai_restore_path())
-
-            def _done(value, error):
-                if error is not None:
-                    log_print(f"[DNS-AI] Порядок входов в Windows не обновлён: {error}")
-                elif (value or {}).get("changed"):
-                    log_print("[DNS-AI] Порядок входов в списке серверов Windows обновлён.")
-            ui_jobs.submit(_work, _done, "NovaDnsAiEntrancePush")
-
-        def _choose_dns_ai_entrance(choice):
-            choice = nova_dns_ai.normalize_entrance(choice)
-            windows_note = ""
-            if choice == "ru":
-                # Принята ли ссылка — вопрос выбора входа. Метод системного DoH Windows (POST у ru даёт 413)
-                # решает только одно: попадёт ли ru в список серверов Windows. Раньше он запрещал и сам
-                # выбор, и принятая ссылка выглядела отвергнутой, хотя Nova ходит к ru сама по GET.
-                reason = nova_dns_ai.ru_blocker()
-                if reason:
-                    messagebox.showinfo("DNS-AI", f"Вход ru сейчас недоступен: {reason}.", parent=root)
-                    return
-                windows_note = nova_dns_ai.windows_ru_blocker()
-            settings = load_routing_settings()
-            settings.setdefault("system", {})["dns_ai_entrance"] = choice
-            save_routing_settings(settings)
-            nova_dns_ai.set_preferred_entrance(choice)
-            log_print(f"[DNS-AI] Первым идёт вход: {choice if choice != 'auto' else 'dns → cf → ru'}.")
-            if windows_note:
-                log_print(f"[DNS-AI] Вход ru выбран для DNS-клиента Nova (GET). Windows: {windows_note}.")
-                messagebox.showinfo(
-                    "DNS-AI",
-                    "Вход ru выбран: ссылка принята, Nova ходит к ru сама (GET)."+"\n\n"+
-                    "Для списка серверов Windows: " + windows_note + ".",
-                    parent=root)
-            _push_dns_ai_entrance_to_windows()
-
-        def _set_dns_ai_personal_link():
-            """ru.dns-ai.ru работает только по личной ссылке из Витрины; без неё этот вход пропускается."""
-            try:
-                text = simpledialog.askstring(
-                    "DNS-AI", "Личная ссылка ru.dns-ai.ru из Витрины:", parent=root, show="*")
-            except Exception:
-                text = None
-            if not (text or "").strip():
-                return
-            try:
-                nova_dns_ai.save_personal_token(text)
-            except (ValueError, RuntimeError, OSError) as error:
-                messagebox.showerror("DNS-AI", str(error), parent=root)
-                return
-            log_print("[DNS-AI] Личная ссылка ru.dns-ai.ru сохранена, проверяю…")
-
-            def _done(state, error):
-                if error is not None or state == nova_dns_ai.LINK_UNVERIFIED:
-                    log_print("[DNS-AI] Ссылка ru: не удалось проверить, сохранено.")
-                    messagebox.showinfo("DNS-AI", "Не удалось проверить, ссылка сохранена. "
-                                        "Nova проверит её позже сама.", parent=root)
-                elif state == nova_dns_ai.LINK_REJECTED:
-                    log_print("[DNS-AI] Ссылка ru не принята (404).")
-                    messagebox.showwarning("DNS-AI", "Ссылка не принята (проверьте в Витрине, не отозвана ли). "
-                                           "Она сохранена, но выбрать ru нельзя, пока её не примут.", parent=root)
-                else:
-                    log_print("[DNS-AI] Ссылка ru принята: вход ru можно выбрать в меню.")
-                    messagebox.showinfo("DNS-AI", "Ссылка принята. Вход ru можно выбрать в меню.", parent=root)
-            ui_jobs.submit(nova_dns_ai.check_personal_link, _done, "NovaDnsAiLinkCheck")
-
-        def _clear_dns_ai_personal_link():
-            nova_dns_ai.clear_personal_token()
-            log_print("[DNS-AI] Личная ссылка ru.dns-ai.ru удалена: вход ru пропускается.")
-            try:
-                if _sync_dns_ai_entrance() == "auto":
-                    _push_dns_ai_entrance_to_windows()
-            except Exception:
-                pass
-
-        def _open_dns_ai_menu(_key, x_root, y_root):
-            old = dns_ai_install_state["menu"]
-            if old is not None:
-                old.destroy()
-            menu = nova_desktop_ui.ThemedMenu(root, work_area=get_monitor_work_area, **_vpn_menu_options())
-            dns_ai_install_state["menu"] = menu
-            effective = get_dns_ai_effective_choice()
-            busy = bool(dns_ai_install_state["busy"])
-            menu.add_command(label="🍃 DNS-AI", state="disabled")
-            menu.add_separator()
-            for choice, caption in (("dns_ai", "Работать через DNS-AI"), ("system", "Использовать системный DNS")):
-                mark = "● " if effective == choice else "○ "
-                if busy:
-                    menu.add_command(label=mark + caption, state="disabled")
-                else:
-                    menu.add_command(label=mark + caption, command=lambda value=choice: _choose_dns_ai(value))
-            if busy:
-                menu.add_command(label="Настройка DNS over HTTPS…", state="disabled")
-            menu.add_separator()
-            has_link = bool(nova_dns_ai.load_personal_token())
-            current_entrance = nova_dns_ai.normalize_entrance(
-                (load_routing_settings().get("system") or {}).get("dns_ai_entrance"))
-            menu.add_command(label="Вход DNS-AI", state="disabled")
-            for key, caption in (("auto", "Авто: dns → cf → ru"), ("dns", "dns.dns-ai.ru"),
-                                 ("cf", "cf.dns-ai.ru (Cloudflare)"), ("ru", "ru.dns-ai.ru")):
-                mark = "● " if current_entrance == key else "○ "
-                blocker = nova_dns_ai.ru_blocker() if key == "ru" else ""
-                if blocker:
-                    menu.add_command(label=f"{mark}{caption} — {blocker}", state="disabled")
-                else:
-                    menu.add_command(label=mark + caption,
-                                     command=lambda value=key: _choose_dns_ai_entrance(value))
-            menu.add_command(label=("Заменить личную ссылку ru…" if has_link else "Личная ссылка ru.dns-ai.ru…"),
-                             command=_set_dns_ai_personal_link)
-            if has_link:
-                menu.add_command(label="Удалить личную ссылку ru", command=_clear_dns_ai_personal_link)
-            _popup_vpn_menu(menu, x_root, y_root)
-
-        dns_ai_indicator_pill.set_click_handler(_open_dns_ai_menu)
 
         def _open_main_link(url):
             def _open():
@@ -35462,15 +36085,8 @@ function FindProxyForURLEx(url, host) {{
             btn_update.font_spec = fonts["notice"]
             btn_update.tk_font.configure(family=fonts["notice"][0], size=fonts["notice"][1], weight="bold")
             btn_update.config(fg=SETTINGS_THEME["accent"])
-            for pill, role in ((region_indicator_pill, "body"), (dns_ai_indicator_pill, "caption")):
-                pill.font_spec = fonts[role]
-                pill.tk_font.configure(family=fonts[role][0], size=fonts[role][1], weight="normal")
-                pill.bg_color = SETTINGS_THEME["panel"]
-                pill.segments = [(text, SETTINGS_THEME["muted"] if color == previous_settings["muted"] else color)
-                                 for text, color in pill.segments]
-                pill._anim_labels = [(text, SETTINGS_THEME["muted"] if color == previous_settings["muted"] else color)
-                                     for text, color in pill._anim_labels]
-                pill._redraw()
+            with contextlib.suppress(Exception):
+                region_indicator_pill.apply_theme(SETTINGS_THEME, fonts, UI_SCALE)
             old_status_color = status_label.fg
             status_label.config(fg=SETTINGS_THEME["accent"] if old_status_color == previous_settings["accent"]
                                 else SETTINGS_THEME["text"] if old_status_color == previous_settings["text"]
@@ -35556,13 +36172,7 @@ function FindProxyForURLEx(url, host) {{
             footer_links[1].move_to(gratitude_right, layout["links_y"], "e")
             telegram_right = gratitude_right - footer_links[1].tk_font.measure(footer_links[1].text_val) - round(28 * UI_SCALE)
             footer_links[0].move_to(telegram_right, layout["links_y"], "e")
-            region_indicator_pill.slot_width = layout["slot_width"]
-            region_indicator_pill.button_width = layout["slot_button_w"]
-            region_indicator_pill.button_centers = layout["slot_button_centers"]
-            region_indicator_pill.next_centers = layout["slot_next_centers"]
-            region_indicator_pill.next_width = layout["slot_next_w"]
-            region_indicator_pill.move_to(layout["slot_x"], layout["slot_y"])
-            dns_ai_indicator_pill.move_to(width - layout["slot_x"], layout["route_heading_y"])
+            region_indicator_pill.set_rect(layout["selector_rect"])
 
         main_canvas.bind("<Configure>", layout_main_scene, add="+")
         root.after_idle(layout_main_scene)
@@ -35588,24 +36198,26 @@ function FindProxyForURLEx(url, host) {{
                 pass
             return "EU"
 
-        def apply_main_connection_indicator_state(warp_ok, opera_ok, opera_label=None, vpn_label=None, tor_ok=False):
+        def apply_main_connection_indicator_state(warp_ok, opera_ok, opera_label=None, vpn_label=None, tor_ok=False, secondary_needed=True):
             try:
                 region_indicator_pill.stop_animation()
             except:
                 pass
             regions = []
 
-            # Primary VPN: CF AWG, CF MASQUE, PROTON NL, imported protocol, CF WARP; the pending choice while down.
+            # Primary VPN: PROTON NL, NOVA, CF AWG, CF MASQUE, OPERA, TOR; the pending choice while down.
             vpn_text = str(vpn_label or "АВТО")
             if warp_ok:
                 regions.append((vpn_text, INDICATOR_WARP, "primary"))
             else:
                 regions.append((vpn_text + "...", "#777777", "primary"))  # Grey and dots for pending/failed
 
-            # Secondary VPN: EU / US (Opera) or TOR.
+            # Secondary VPN: EU / US / AS (Opera), TOR, ВЫКЛ or ОЖИД.
             eu_label = str(opera_label or _get_opera_region_indicator_label())
             secondary_color = INDICATOR_TOR if eu_label.upper() == "TOR" else INDICATOR_EU
-            if opera_ok:
+            if eu_label in ("ВЫКЛ", "ОЖИД."):
+                regions.append((eu_label, "#8c98a8", "secondary"))
+            elif opera_ok:
                 regions.append((eu_label, secondary_color, "secondary"))
             else:
                 regions.append((eu_label + "...", "#777777", "secondary"))
@@ -35622,7 +36234,7 @@ function FindProxyForURLEx(url, host) {{
                     log_print(f"[UI] Индикаторы VPN: {shown}")
             except Exception as e:
                 safe_trace(f"[UI] indicator pill update failed: {e}")
-                
+
             try:
                 # Перезапуск Nova: старая копия ещё несколько секунд гасит
                 # сервисы, этот опрос видит упавшие туннели и переписывал
@@ -35630,7 +36242,7 @@ function FindProxyForURLEx(url, host) {{
                 # а надпись здесь принадлежит остановке — не трогаем её.
                 if getattr(restart_nova, "_in_progress", False):
                     return
-                both_ok = bool(warp_ok and opera_ok)
+                both_ok = bool(warp_ok and (opera_ok or not secondary_needed))
                 held = bool(globals().get("routing_held", False))
                 if both_ok:
                     global has_connected_once
@@ -35656,26 +36268,8 @@ function FindProxyForURLEx(url, host) {{
             except:
                 pass
 
-        def apply_dns_ai_indicator_state(system_dns_ai, rules_applied, ai_unlock_enabled):
-            try:
-                # Градиент - это факт о системе, а не о настройке: DNS
-                # машины идёт через DNS-AI прямо сейчас - неважно, адресами в
-                # адаптере или перехватом на 127.0.0.1. Он остаётся верным и при
-                # выключенной разблокировке ИИ, поэтому галка в настройках его
-                # не гасит. Серый - уже про работу самой Nova: подмену делает
-                # её каскад NRPT, а его без разблокировки не бывает.
-                if system_dns_ai:
-                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_DNS_AI, "dns_ai")])
-                elif ai_unlock_enabled and rules_applied:
-                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_PENDING, "dns_ai")])
-                else:
-                    dns_ai_indicator_pill.set_regions([("🍃 DNS-AI", INDICATOR_PENDING, "dns_ai")])
-            except:
-                pass
-
         dns_ai_watch_state = {
             "known": None,        # прошлый ответ «DNS машины идёт через DNS-AI»
-            "shown": None,        # что уже нарисовано, чтобы не дёргать Tk впустую
             "next_check_ts": 0.0,
         }
 
@@ -35754,18 +36348,6 @@ function FindProxyForURLEx(url, host) {{
                     ).start()
                 except:
                     pass
-            desired = (system_dns_ai, bool(_nrpt_state.get("rules_applied", False)), ai_unlock_enabled)
-            if desired == dns_ai_watch_state.get("shown"):
-                return
-            dns_ai_watch_state["shown"] = desired
-            try:
-                if root:
-                    root.after(
-                        0,
-                        lambda state=desired: apply_dns_ai_indicator_state(state[0], state[1], state[2]),
-                    )
-            except:
-                pass
 
         def refresh_main_connection_indicators():
             apply_main_connection_indicator_state(False, False)
@@ -35774,6 +36356,8 @@ function FindProxyForURLEx(url, host) {{
                 last_state = None
                 pending_state = None
                 pending_count = 0
+                last_selector_snapshot = None
+                meta_cache = {"ts": 0.0, "countries": [], "nova_count": 0, "custom_count": 0}
                 DEBOUNCE_THRESHOLD = 2
                 while not is_closing:
                     warp_ok = False
@@ -35786,21 +36370,29 @@ function FindProxyForURLEx(url, host) {{
                         backend_ok = False
 
                     vpn_label = "АВТО"
+                    primary_choice = {"kind": nova_vpn_slots.PRIMARY_AUTO, "country": "", "profile": "", "port": None, "region": "EU", "entry": "auto"}
                     try:
                         wm = globals().get("warp_manager")
+                        primary_choice = (
+                            wm.get_primary_choice() if wm is not None
+                            else nova_vpn_slots.primary_choice_from_selection(nova_profiles.load_selection(get_base_dir()))
+                        )
                         warp_connected = bool(getattr(wm, "is_connected", False)) if wm else False
-                        warp_port = int(globals().get("WARP_PORT", 1370))
+                        p_backend = str(getattr(wm, "active_backend", "") or "") if wm else ""
+                        if p_backend == "opera":
+                            warp_port = 1371
+                        elif p_backend == "tor":
+                            tm_p = globals().get("tor_manager")
+                            warp_port = int(getattr(tm_p, "socks_port", 0) or nova_tor.SOCKS_PORT)
+                        else:
+                            warp_port = int(globals().get("WARP_PORT", 1370))
                         port_open = is_local_port_open_quick(warp_port, timeout=1.0)
                         if not warp_connected and port_open and wm:
-                            backend = getattr(wm, "active_backend", "")
-                            helper_attr = f"{backend}_process" if backend in getattr(wm, "USERSPACE_BACKENDS", ()) else "awg_process"
+                            helper_attr = f"{p_backend}_process" if p_backend in getattr(wm, "USERSPACE_BACKENDS", ()) else "awg_process"
                             proc = getattr(wm, helper_attr, None)
                             if proc and proc.poll() is None:
                                 warp_connected = True
                         warp_ok = bool(warp_connected and port_open)
-                        # The watchdog's verdict is what the PAC and vpn-egress.json are built from. A
-                        # working WARP with a stale is_connected flag read as down here (the status
-                        # then stayed «ПОДКЛЮЧЕНИЕ» with both VPNs up), so the verdict wins when it exists.
                         _runtime = globals().get("vpn_slots_runtime")
                         _primary_verdict = _runtime.route_primary_up() if _runtime is not None else None
                         if _primary_verdict is not None:
@@ -35809,8 +36401,8 @@ function FindProxyForURLEx(url, host) {{
                             vpn_label = str(wm.get_vpn_label() or "АВТО")
                         elif wm is None:
                             vpn_label = nova_vpn_slots.primary_indicator_label(
-                                "", "", False, nova_vpn_slots.primary_choice_from_selection(
-                                    nova_profiles.load_selection(get_base_dir()))["kind"])
+                                "", "", False, primary_choice.get("kind"),
+                                region=primary_choice.get("region", ""))
                     except:
                         warp_ok = False
 
@@ -35821,12 +36413,22 @@ function FindProxyForURLEx(url, host) {{
                     except:
                         tor_ok = False
 
+                    sec_choice = get_secondary_vpn_choice()
+                    sec_needed = sec_choice.get("mode") != nova_vpn_slots.SECONDARY_OFF
+                    sec_state = "off" if not sec_needed else "pending"
                     try:
                         ctl = globals().get("secondary_vpn_controller")
                         if ctl is not None and ctl.running:
-                            opera_ok = bool(ctl.is_up())
+                            sec_needed = bool(ctl.is_needed())
+                            opera_ok = bool(ctl.is_up()) if sec_needed else False
                             opera_label = str(ctl.label() or opera_label)
-                        else:
+                            if ctl.is_off():
+                                sec_state = "off"
+                            elif ctl.is_standby():
+                                sec_state = "standby"
+                            else:
+                                sec_state = "active" if opera_ok else "pending"
+                        elif sec_needed:
                             opm = globals().get("opera_proxy_manager")
                             opera_ok = bool(
                                 opm
@@ -35834,10 +36436,48 @@ function FindProxyForURLEx(url, host) {{
                             )
                             if opm and hasattr(opm, "get_runtime_region_label"):
                                 opera_label = str(opm.get_runtime_region_label() or opera_label)
+                            sec_state = "active" if opera_ok else "pending"
+                        else:
+                            opera_ok = False
+                            opera_label = "ВЫКЛ"
+                            sec_state = "off"
                     except:
                         opera_ok = False
 
-                    current_state = (warp_ok, opera_ok, opera_label, vpn_label, tor_ok)
+                    now_mono = time.monotonic()
+                    if now_mono - meta_cache["ts"] >= 10.0:
+                        with contextlib.suppress(Exception):
+                            records = nova_profiles.list_profiles(get_base_dir())
+                            valid_recs = [r for r in records if isinstance(r, dict) and r.get("valid")]
+                            meta_cache["countries"] = nova_vpn_slots.order_countries(nova_profiles.proton_countries(valid_recs))
+                            nova_sub = nova_vpn_slots.NOVA_LIST_SUBSCRIPTION
+                            meta_cache["nova_count"] = sum(1 for r in valid_recs if r.get("subscription") == nova_sub)
+                            meta_cache["custom_count"] = sum(
+                                1 for r in valid_recs
+                                if r.get("group") in (nova_profiles.GROUP_CUSTOM, nova_profiles.GROUP_VLESS)
+                                and r.get("subscription") != nova_sub
+                            )
+                            meta_cache["ts"] = now_mono
+
+                    selector_snapshot = {
+                        "primary_choice": dict(primary_choice),
+                        "secondary_choice": dict(sec_choice),
+                        "proton_countries": list(meta_cache["countries"]),
+                        "nova_count": meta_cache["nova_count"],
+                        "custom_count": meta_cache["custom_count"],
+                        "primary_up": warp_ok,
+                        "primary_label": vpn_label,
+                        "secondary_up": opera_ok,
+                        "secondary_state": sec_state,
+                        "secondary_label": opera_label,
+                    }
+                    if selector_snapshot != last_selector_snapshot:
+                        last_selector_snapshot = selector_snapshot
+                        with contextlib.suppress(Exception):
+                            if root and hasattr(region_indicator_pill, "set_selector_state"):
+                                root.after(0, lambda snap=selector_snapshot: region_indicator_pill.set_selector_state(snap))
+
+                    current_state = (warp_ok, opera_ok, opera_label, vpn_label, tor_ok, sec_needed)
                     if current_state == last_state:
                         pending_state = None
                         pending_count = 0
@@ -35853,7 +36493,7 @@ function FindProxyForURLEx(url, host) {{
                                     root.after(
                                         0,
                                         lambda state=current_state: apply_main_connection_indicator_state(
-                                            state[0], state[1], state[2], state[3], state[4]
+                                            state[0], state[1], state[2], state[3], state[4], state[5]
                                         ),
                                     )
                             except:
@@ -35959,12 +36599,6 @@ function FindProxyForURLEx(url, host) {{
 
         root.update()
         
-        # Auto-open log window if --show-log argument is present (restart)
-        if ARGS_PARSED.get('show_log', False):
-            show_log_window()
-        else:
-            hide_log_window()
-        
         # Показываем окно НЕМЕДЛЕННО и ПЛАВНО
         if ARGS_PARSED.get('minimized', False):
             try: apply_window_icon(root)
@@ -35983,6 +36617,12 @@ function FindProxyForURLEx(url, host) {{
             root.focus_force()
             root.update() # Принудительная отрисовка GUI
             root.after(100, lambda: root.attributes("-topmost", False))
+
+        # Auto-open log window after root is mapped (transient(root) reports 1x1 while root is withdrawn)
+        if ARGS_PARSED.get('show_log', False) and not ARGS_PARSED.get('minimized', False):
+            show_log_window()
+        else:
+            hide_log_window()
 
         def run_deferred_startup_repairs():
             if not deferred_startup_repairs:

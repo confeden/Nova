@@ -35,7 +35,9 @@ import subprocess
 import threading
 import time
 import zlib
+import nova_native
 import nova_proxy
+from nova_vpn_slots import normalize_proton_port
 
 __all__ = [
     # layout constants
@@ -44,8 +46,9 @@ __all__ = [
     "RUNTIME_DIRNAME", "RELAY_KEY_FILENAME", "LEGACY_AWG_DIRNAME", "SELECTION_FILENAME", "STATS_FILENAME",
     "GENERATED_WARP_PREFIX", "BUNDLED_WARP_PREFIX",
     "TEMP_DIRNAME", "CF_WS_KEY_FILENAME", "LEGACY_AWG_STATE_FILENAME", "PRIVATE_FILENAMES",
-    "MODE_AUTO", "MODE_GROUP", "MODE_PROFILE", "BACKEND_AWG", "BACKEND_MASQUE", "BACKEND_VLESS",
-    "BACKEND_WARP_CLI",
+    "MODE_AUTO", "MODE_GROUP", "MODE_PROFILE", "MODE_OPERA", "MODE_TOR",
+    "BACKEND_AWG", "BACKEND_MASQUE", "BACKEND_VLESS", "BACKEND_WARP_CLI",
+    "BACKEND_OPERA", "BACKEND_TOR", "BACKEND_NOVA_LIST",
     "ORIGIN_BUNDLED", "ORIGIN_GENERATED", "ORIGIN_IMPORTED", "ORIGIN_SUBSCRIPTION",
     "KIND_AWG", "KIND_MASQUE", "KIND_VLESS", "KIND_PROXY",
     "AUTO_GENERATED_LEAD_LIMIT", "AUTO_PROTON_LIMIT", "MASQUE_DEFAULT_PORTS",
@@ -69,6 +72,7 @@ __all__ = [
     # selection / plans
     "load_selection", "save_selection", "normalize_selection", "resolve_effective_selection",
     "group_empty_message", "build_attempt_plan", "build_recovery_plan", "record_country", "proton_countries",
+    "strip_ipv6_csv", "proton_awg_runtime_profile",
     "handshake_probe_target", "proton_liveness", "VLESS_MEMORY_SEC",
     # stats
     "load_stats", "record_outcome", "record_rtts", "record_handshake_probes",
@@ -96,8 +100,7 @@ GROUP_MASQUE = "MASQUE"
 # folder per backend is what keeps "choose this profile" from meaning "start the wrong program".
 GROUP_VLESS = "VLESS"
 GROUP_CUSTOM = "Custom"
-# Owner 2026-11-14 order everywhere: NOVA > CF AWG > MASQUE > Opera > Proton > Tor (D69); list_profiles and the tabs follow it.
-GROUPS = (GROUP_CLOUDFLARE, GROUP_MASQUE, GROUP_PROTON, GROUP_VLESS, GROUP_CUSTOM)
+GROUPS = (GROUP_PROTON, GROUP_CLOUDFLARE, GROUP_MASQUE, GROUP_VLESS, GROUP_CUSTOM)
 RUNTIME_DIRNAME = ".runtime"
 RELAY_KEY_FILENAME = "opera_relay.key"
 LEGACY_AWG_DIRNAME = "awg"
@@ -125,21 +128,28 @@ _IGNORED_SUFFIXES = (".tmp", ".pending", ".lock", ".bak")
 MODE_AUTO = "auto"
 MODE_GROUP = "group"
 MODE_PROFILE = "profile"
-_MODES = (MODE_AUTO, MODE_GROUP, MODE_PROFILE)
+MODE_OPERA = "opera"
+MODE_TOR = "tor"
+_MODES = (MODE_AUTO, MODE_GROUP, MODE_PROFILE, MODE_OPERA, MODE_TOR)
 
 BACKEND_AWG = "awg"
 BACKEND_MASQUE = "masque"
 BACKEND_VLESS = "vless"
 BACKEND_WARP_CLI = "warp-cli"
-# «Авто» step with no profile of its own: the walker runs the Nova list batch scan here and walks
-# the nodes it found alive, fastest first (owner 2026-11-12, Nova Android parity).
+BACKEND_OPERA = "opera"
+BACKEND_TOR = "tor"
 BACKEND_NOVA_LIST = "nova-list"
-NOVA_LIST_SUBSCRIPTION = "nova-list"  # nova_subscriptions.NOVA_LIST_ID
-# «Авто» tries its modes in this order and spends at most this long on each one.
-# Owner 2026-11-14: primary «Авто» walks CF AWG > MASQUE > Proton > Custom; the Nova list moved to the
-# secondary ring (nova_vpn_slots.secondary_attempts). "nova" stays a label for a remembered/explicit Nova node.
-AUTO_MODE_ORDER = ("warp", "masque", "proton", "custom")
-AUTO_MODE_LABELS = {"nova": "Nova", "masque": "MASQUE", "warp": "WARP", "proton": "Proton", "custom": "Custom"}
+NOVA_LIST_SUBSCRIPTION = "nova-list"
+AUTO_MODE_ORDER = ("proton", "nova", "warp", "masque", "opera", "tor")
+AUTO_MODE_LABELS = {
+    "proton": "Proton",
+    "nova": "Nova",
+    "warp": "WARP",
+    "masque": "MASQUE",
+    "opera": "Opera",
+    "tor": "Tor",
+    "custom": "Custom",
+}
 AUTO_MODE_BUDGET_SEC = 120.0
 
 ORIGIN_BUNDLED = "bundled"
@@ -552,49 +562,60 @@ def _text_mode_lines(text):
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def parse_awg_conf(text):
-    """Parse wg-quick/AWG text exactly like nova.pyw `WarpManager._parse_awg_source_profile`.
+def _endpoint_is_name(record):
+    host = _split_endpoint(str((record or {}).get("endpoint") or ""))
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host[0])
+        return False
+    except ValueError:
+        return True
 
-    `#`/`;` comment lines are skipped, keys are lowercased into `interface`/`peer` (last one
-    wins), AWG keys Jc/Jmin/Jmax/S1-4/H1-4/I1-5 of `[Interface]` are also kept verbatim in
-    `awg_lines` with their original case. `Reserved` and every other key stay out of
-    `awg_lines`. A leading BOM is NOT stripped here: nova.pyw's reader keeps it, which is why
-    `list_profiles` flags a file whose BOM hides a line (`ISSUE_FILE_BOM`).
-    """
-    parsed = {"interface": {}, "peer": {}, "awg_lines": []}
-    current_section = ""
-    for line in _text_mode_lines(_coerce_text(text)):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current_section = stripped[1:-1].strip().lower()
-            continue
-        if "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        key = key.strip()
-        value = value.strip()
-        key_low = key.lower()
-        if current_section == "interface":
-            parsed["interface"][key_low] = value
-            if _AWG_KEY_RE.match(key):
-                parsed["awg_lines"].append(f"{key} = {value}")
-        elif current_section == "peer":
-            parsed["peer"][key_low] = value
-    return parsed
+
+def _record_summary(record):
+    if not isinstance(record, dict):
+        return {}
+    return {
+        "id": str(record.get("id") or ""),
+        "group": str(record.get("group") or ""),
+        "name": str(record.get("name") or ""),
+        "kind": str(record.get("kind") or ""),
+        "origin": str(record.get("origin") or ""),
+        "valid": bool(record.get("valid")),
+        "identity": str(record.get("identity") or ""),
+        "endpoint": str(record.get("endpoint") or ""),
+        "subscription": str(record.get("subscription") or ""),
+    }
+
+
+def _attempt_summary(attempt):
+    if not isinstance(attempt, dict):
+        return {}
+    out = {"backend": str(attempt.get("backend") or "")}
+    rec = attempt.get("profile")
+    if isinstance(rec, dict):
+        out["profile"] = _record_summary(rec)
+    elif isinstance(attempt.get("profile_id"), str):
+        out["profile_id"] = attempt["profile_id"]
+    if "proton_port" in attempt and attempt["proton_port"] is not None:
+        out["proton_port"] = attempt["proton_port"]
+    if "region" in attempt:
+        out["region"] = attempt["region"]
+    if "entry" in attempt:
+        out["entry"] = attempt["entry"]
+    return out
+
+
+def parse_awg_conf(text):
+    return nova_native.call("parse_awg_conf", {"text": _coerce_text(text)})
 
 
 def awg_identity_key(parsed, path_or_name=""):
-    """The WireGuard identity a profile connects as (nova.pyw `_awg_profile_identity_key`)."""
-    interface = (parsed or {}).get("interface", {}) or {}
-    key = str(interface.get("privatekey", "")).strip()
-    if key:
-        return key
-    address = str(interface.get("address", "")).strip()
-    if address:
-        return address
-    return os.path.basename(str(path_or_name or ""))
+    return nova_native.call("awg_identity_key", {
+        "parsed": parsed if isinstance(parsed, dict) else {"interface": {}, "peer": {}, "awg_lines": []},
+        "path_or_name": str(path_or_name or ""),
+    })
 
 
 CLOUDFLARE_WARP_PEER_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -604,209 +625,32 @@ CHECK_CONFLICT_SHARED_KEY = "shared_key"
 
 
 def live_check_conflict(check_text, live_text, group=""):
-    """Why a check of `check_text` must not start beside the live AWG tunnel; "" when it may.
-
-    A check starts a second wireproxy. A PrivateKey other than the live one never touches the live
-    tunnel; a shared key depends on the server, measured with the live tunnel probed once a second:
-    * Cloudflare WARP (peer CLOUDFLARE_WARP_PEER_KEY) keeps both sessions of one key, even on the live
-      endpoint itself: live 19/19 during the check and 22/22 after, while the check carried data too.
-      Every WARPgen_NN shares one key, so refusing here left the group uncheckable while connected.
-    * Proton answers no handshake for a key connected to another of its servers (NL-FREE-237 alone 7/8,
-      beside NO-FREE-9 on the same key no handshake in 30 s, the live tunnel unharmed): the check could
-      only report a working server as dead.
-    * A plain WireGuard server moves the key to the newest endpoint, so a check against the live peer
-      would take the tunnel's traffic.
-    Any other server with the live key is unmeasured and may refuse like Proton — a Proton conf imported
-    into Custom is one — so it is skipped too rather than recorded as a failure.
-    """
-    check = parse_awg_conf(check_text)
-    check_key = _strip_inline_comment(check["interface"].get("privatekey", ""))
-    if not check_key:
-        return ""
-    live = parse_awg_conf(live_text)
-    if _strip_inline_comment(live["interface"].get("privatekey", "")) != check_key:
-        return ""
-    check_peer = _strip_inline_comment(check["peer"].get("publickey", ""))
-    if check_peer == CLOUDFLARE_WARP_PEER_KEY:
-        return ""
-    if group == GROUP_PROTON:
-        return CHECK_CONFLICT_SINGLE_SESSION
-    if check_peer and check_peer == _strip_inline_comment(live["peer"].get("publickey", "")):
-        return CHECK_CONFLICT_SAME_PEER
-    return CHECK_CONFLICT_SHARED_KEY
-
-
-def _sections(text):
-    found = set()
-    for line in _text_mode_lines(text):
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            found.add(stripped[1:-1].strip().lower())
-    return found
+    return nova_native.call("live_check_conflict", {
+        "check_text": _coerce_text(check_text),
+        "live_text": _coerce_text(live_text),
+        "group": str(group or ""),
+    })
 
 
 def validate_awg_conf(text):
-    """Russian issues for a wg-quick/AWG text; empty list means usable.
-
-    Only `WARNING_AWG3` is non-fatal (see `is_fatal_issue`).
-    """
-    text = _coerce_text(text)
-    parsed = parse_awg_conf(text)
-    sections = _sections(text)
-    interface, peer = parsed["interface"], parsed["peer"]
-    issues = []
-    if "interface" not in sections:
-        issues.append(ISSUE_NO_INTERFACE)
-    if "peer" not in sections:
-        issues.append(ISSUE_NO_PEER)
-    private_key = _strip_inline_comment(interface.get("privatekey", ""))
-    if not private_key:
-        issues.append(ISSUE_NO_PRIVATE_KEY)
-    elif not _is_wg_key(private_key):
-        issues.append(ISSUE_BAD_PRIVATE_KEY)
-    public_key = _strip_inline_comment(peer.get("publickey", ""))
-    if not public_key:
-        issues.append(ISSUE_NO_PEER_PUBLIC_KEY)
-    elif not _is_wg_key(public_key):
-        issues.append(ISSUE_BAD_PEER_PUBLIC_KEY)
-    endpoint = _strip_inline_comment(peer.get("endpoint", ""))
-    if not endpoint:
-        issues.append(ISSUE_NO_ENDPOINT)
-    elif _split_endpoint(endpoint) is None:
-        issues.append(ISSUE_ENDPOINT_NO_PORT)
-    if not _strip_inline_comment(interface.get("address", "")):
-        issues.append(ISSUE_NO_ADDRESS)
-    if _AWG3_KEY_RE.search(text):
-        issues.append(WARNING_AWG3)
-    return issues
-
-
-def _fingerprint_value(key, value):
-    value = _strip_inline_comment(value)
-    value = re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", value))
-    if key == "endpoint":
-        value = value.lower()
-    return value
+    return nova_native.call("validate_awg_conf", {"text": _coerce_text(text)})
 
 
 def awg_fingerprint(text):
-    """sha256 over sorted `section.key=value` pairs of Interface+Peer; comments, DNS and MTU ignored.
-
-    Two exports of one server that differ only in comments, spacing, DNS or MTU are duplicates.
-    """
-    parsed = parse_awg_conf(text)
-    pairs = []
-    for section in ("interface", "peer"):
-        for key, value in parsed[section].items():
-            if key in ("dns", "mtu"):
-                continue
-            pairs.append(f"{section}.{key}={_fingerprint_value(key, value)}")
-    pairs.sort()
-    return _sha256_hex("awg\n" + "\n".join(pairs))
+    return nova_native.call("awg_fingerprint", {"text": _coerce_text(text)})
 
 
 # --------------------------------------------------------------------------------------------
 # MASQUE identities (port of Nova Android nova-core/engine/masque.go parseMasqueIdentity)
 
-_MASQUE_DETECT_KEYS = (
-    "endpoint_pub_key", "endpoint_v4", "endpoint_v6", "endpoint_v4_candidates", "endpoint_v6_candidates",
-)
-
-
 def looks_like_masque_identity(obj):
-    """Android `masque_config.json` or usque `config.json` shape (private_key + endpoint keys)."""
-    return isinstance(obj, dict) and "private_key" in obj and any(key in obj for key in _MASQUE_DETECT_KEYS)
+    if not isinstance(obj, dict):
+        return False
+    return bool(nova_native.call("looks_like_masque_identity", {"obj": obj}))
 
 
 def _json_str(value):
     return value.strip() if isinstance(value, str) else ""
-
-
-def _parse_ip(value):
-    try:
-        return ipaddress.ip_address(value)
-    except ValueError:
-        return None
-
-
-def _canonical_ip(value, want_v4):
-    """nova-go normalizeEndpointCandidates: netip.ParseAddr, Unmap, family filter -> text, or ""."""
-    ip = _parse_ip(value)
-    if ip is None:
-        return ""
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if (ip.version == 4) != want_v4:
-        return ""
-    return str(ip)
-
-
-def _normalize_tunnel_address(raw):
-    """nova-go normalizeTunnelAddress: "172.16.0.2/32" -> "172.16.0.2"; anything unparsable is kept."""
-    value = str(raw or "").strip()
-    address, sep, bits = value.partition("/")
-    if sep:
-        ip = _parse_ip(address)
-        if ip is not None and "%" not in address and re.fullmatch(r"[0-9]{1,3}", bits) \
-                and int(bits) <= (32 if ip.version == 4 else 128):
-            return str(ip)
-        return value
-    ip = _parse_ip(value)
-    return str(ip) if ip is not None else value
-
-
-def _normalize_endpoint_host(raw):
-    value = str(raw or "").strip()
-    if not value:
-        return ""
-    if value.startswith("[") and "]" in value:
-        return value[1:value.index("]")].strip()
-    if value.count(":") == 1:
-        host = value.split(":", 1)[0]
-        return host.strip().strip("[]")
-    if _parse_ip(value) is not None:
-        return value
-    return value.strip("[]")
-
-
-def _normalize_masque_candidates(primary, candidates, want_v4):
-    ordered = []
-
-    def add(value):
-        normalized = _canonical_ip(_normalize_endpoint_host(value), want_v4)
-        if normalized and normalized not in ordered:
-            ordered.append(normalized)
-
-    add(primary)
-    for candidate in candidates if isinstance(candidates, list) else []:
-        if isinstance(candidate, str):
-            add(candidate)
-    siblings = _MASQUE_SIBLINGS_V4 if want_v4 else _MASQUE_SIBLINGS_V6
-    if any(candidate in siblings for candidate in ordered):
-        for sibling in siblings:
-            add(sibling)
-    return ordered
-
-
-def _normalize_masque_ports(ports):
-    ordered = []
-    for port in ports if isinstance(ports, list) else []:
-        if isinstance(port, bool):
-            continue
-        if isinstance(port, float):
-            value = int(port) if port.is_integer() else 0
-        elif isinstance(port, int):
-            value = port
-        elif isinstance(port, str) and port.strip().isdigit():
-            value = int(port.strip())
-        else:
-            value = 0
-        if 0 < value <= 65535 and value not in ordered:
-            ordered.append(value)
-    for port in MASQUE_DEFAULT_PORTS:
-        if port not in ordered:
-            ordered.append(port)
-    return ordered
 
 
 def _is_sec1_der(der):
@@ -858,76 +702,13 @@ def _masque_key_issues(private_key, public_pem):
 
 
 def normalize_masque_identity(obj):
-    """Normalise an Android/usque MASQUE JSON object -> (identity dict in Android key order, issues).
-
-    usque's `id` maps to `device_id`. Mirrors nova-go `Identity.normalize` + `Validate`: an endpoint
-    is the first IP of its family (a host name or the other family is dropped, never dialled),
-    candidates get the known Cloudflare siblings, tunnel addresses lose a `/32`/`/128` and must be
-    real addresses, ports get the defaults appended. A `nova` metadata object is preserved.
-    """
     if not isinstance(obj, dict):
         return {}, [ISSUE_MASQUE_NOT_IDENTITY]
-    private_key = _json_str(obj.get("private_key"))
-    public_pem = _json_str(obj.get("endpoint_pub_key"))
-    candidates_v4 = _normalize_masque_candidates(
-        _normalize_endpoint_host(_json_str(obj.get("endpoint_v4"))), obj.get("endpoint_v4_candidates"), True)
-    candidates_v6 = _normalize_masque_candidates(
-        _normalize_endpoint_host(_json_str(obj.get("endpoint_v6"))), obj.get("endpoint_v6_candidates"), False)
-    endpoint_v4 = candidates_v4[0] if candidates_v4 else ""
-    endpoint_v6 = candidates_v6[0] if candidates_v6 else ""
-    device_id = _json_str(obj.get("device_id")) or _json_str(obj.get("id"))
-
-    identity = {"private_key": private_key}
-    if endpoint_v4:
-        identity["endpoint_v4"] = endpoint_v4
-    if endpoint_v6:
-        identity["endpoint_v6"] = endpoint_v6
-    if candidates_v4:
-        identity["endpoint_v4_candidates"] = candidates_v4
-    if candidates_v6:
-        identity["endpoint_v6_candidates"] = candidates_v6
-    identity["endpoint_pub_key"] = public_pem
-    endpoint_host = _json_str(obj.get("endpoint_host"))
-    if endpoint_host:
-        identity["endpoint_host"] = endpoint_host
-    identity["ipv4"] = _normalize_tunnel_address(_json_str(obj.get("ipv4")))
-    identity["ipv6"] = _normalize_tunnel_address(_json_str(obj.get("ipv6")))
-    identity["ports"] = _normalize_masque_ports(obj.get("ports"))
-    for key in ("access_token",):
-        if _json_str(obj.get(key)):
-            identity[key] = _json_str(obj.get(key))
-    if device_id:
-        identity["device_id"] = device_id
-    if _json_str(obj.get("license")):
-        identity["license"] = _json_str(obj.get("license"))
-    issued_at = _as_int(obj.get("issued_at"), 0)
-    if issued_at > 0:
-        identity["issued_at"] = issued_at
-    if _json_str(obj.get("last_endpoint")):
-        identity["last_endpoint"] = _json_str(obj.get("last_endpoint"))
-    last_port = _as_int(obj.get("last_port"), 0)
-    if 0 < last_port <= 65535:
-        identity["last_port"] = last_port
-    if isinstance(obj.get("nova"), dict):
-        identity["nova"] = dict(obj["nova"])
-
-    issues = []
-    if not private_key:
-        issues.append(ISSUE_MASQUE_NO_PRIVATE_KEY)
-    if not public_pem:
-        issues.append(ISSUE_MASQUE_NO_PUB_KEY)
-    if not endpoint_v4 and not endpoint_v6:
-        issues.append(ISSUE_MASQUE_NO_ENDPOINT)
-    if not identity["ipv4"] and not identity["ipv6"]:
-        issues.append(ISSUE_MASQUE_NO_TUNNEL_ADDRESS)
-    if identity["ipv4"]:
-        ip = _parse_ip(identity["ipv4"])
-        if ip is None or ip.version != 4:
-            issues.append(ISSUE_MASQUE_BAD_IPV4)
-    if identity["ipv6"]:
-        ip = _parse_ip(identity["ipv6"])
-        if ip is None or ip.version != 6 or ip.ipv4_mapped is not None:  # Go: !Is6() || Is4In6()
-            issues.append(ISSUE_MASQUE_BAD_IPV6)
+    res = nova_native.call("normalize_masque_identity", {"obj": obj})
+    identity = res.get("identity") or {}
+    issues = list(res.get("issues") or [])
+    private_key = _json_str(identity.get("private_key"))
+    public_pem = _json_str(identity.get("endpoint_pub_key"))
     if private_key and public_pem:
         issues.extend(_masque_key_issues(private_key, public_pem))
     return identity, issues
@@ -969,9 +750,9 @@ def _masque_go_type_issues(obj):
 
 
 def masque_fingerprint(identity):
-    """A MASQUE identity is its private key: re-exports with other endpoints are duplicates."""
-    private_key = re.sub(r"\s+", "", _json_str((identity or {}).get("private_key")))
-    return _sha256_hex("masque\n" + private_key)
+    return nova_native.call("masque_fingerprint", {
+        "identity": identity if isinstance(identity, dict) else {},
+    })
 
 
 def _masque_endpoint(identity):
@@ -1225,33 +1006,28 @@ def _file_info(path, st, ext, group):
     return result
 
 
+_LIST_CACHE = {}
+
+
 def list_profiles(base_dir):
     """Every profile under `profiles/<group>/`, groups in `GROUPS` order, natural name order inside.
 
     Pure read: never creates folders, never raises for a missing or unreadable folder.
     Record: id, group, name, path, kind, origin, identity, endpoint, valid, issues, fingerprint.
-    `valid` means the consumer will read the file as written: a .conf is judged on the text
-    nova.pyw's reader sees (a BOM or UTF-16 that hides lines -> ISSUE_FILE_BOM/UTF16), a .json on
-    nova-go's ParseIdentity rules. Every .json in MASQUE and Custom is listed, broken ones as
-    invalid; in the two AWG folders only MASQUE identities are.
     """
     root = os.path.abspath(profiles_dir(base_dir))
-    records = []
+    scanned_groups = []
+    snapshot_sig = []
     for group in GROUPS:
         folder = os.path.join(root, group)
-        # scandir, not listdir + stat: on Windows the size and mtime come with the directory read
-        # itself, so a folder of a few hundred profiles costs one directory read instead of one
-        # file open per profile — on an HDD that was most of the «Профили» refresh (owner 2026-11-15).
         try:
             with os.scandir(folder) as scan:
                 dir_entries = {item.name: item for item in scan}
         except OSError:
             continue
         entries = list(dir_entries)
-        group_records = []
-        seen_ids = set()
-        # .conf before .json so a stem clash keeps the AWG file on the plain id.
         entries.sort(key=lambda e: (os.path.splitext(e)[1].lower() != ".conf", e.lower()))
+        group_files = []
         for entry in entries:
             if _is_ignored_filename(entry):
                 continue
@@ -1259,21 +1035,38 @@ def list_profiles(base_dir):
             ext = ext.lower()
             if ext not in (".conf", ".json") or not stem:
                 continue
-            path = os.path.join(folder, entry)
             try:
                 st = dir_entries[entry].stat()
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
+            group_files.append((entry, stem, ext, st))
+            snapshot_sig.append((group, entry, st.st_mtime_ns, st.st_size))
+        scanned_groups.append((group, folder, group_files))
+
+    sig_key = tuple(snapshot_sig)
+    with _FILE_CACHE_LOCK:
+        cached = _LIST_CACHE.get(root)
+    if cached is not None and cached[0] == sig_key:
+        return [dict(r, issues=list(r["issues"])) for r in cached[1]]
+
+    records = []
+    has_transient_error = False
+    for group, folder, group_files in scanned_groups:
+        group_records = []
+        seen_ids = set()
+        for entry, stem, ext, st in group_files:
+            path = os.path.join(folder, entry)
             info = _file_info(path, st, ext, group)
             if info is None:
                 continue
             profile_id = make_profile_id(group, stem)
             issues = info["issues"]
             valid = info["valid"]
+            if issues and str(issues[0]).startswith("Не удалось прочитать файл:"):
+                has_transient_error = True
             if profile_id.lower() in seen_ids:
-                # "x.conf" and "x.json" in one folder: the second keeps a distinct id and is unusable.
                 profile_id = make_profile_id(group, entry)
                 issues = issues + [f"Имя «{stem}» уже занято другим файлом этой группы"]
                 valid = False
@@ -1296,6 +1089,11 @@ def list_profiles(base_dir):
             })
         group_records.sort(key=lambda r: natural_key(r["name"]))
         records.extend(group_records)
+    if not has_transient_error:
+        with _FILE_CACHE_LOCK:
+            if len(_LIST_CACHE) >= 8:
+                _LIST_CACHE.clear()
+            _LIST_CACHE[root] = (sig_key, [dict(r, issues=list(r["issues"])) for r in records])
     return records
 
 
@@ -1316,50 +1114,19 @@ def _find_record(base_dir, profile_id):
 
 
 _COUNTRY_CODE_RE = re.compile(r"[A-Z]{2}")
-_PROTON_COUNTRY_NAME_RE = re.compile(r"(?i)([A-Z]{2})-FREE-[0-9]+")
-
-
 def normalize_selection(sel):
-    """Coerce any selection-like value to `{"version":1,"mode",["group"],["profile"],["country"]}`.
-
-    `country` exists only for the Proton group: it narrows the group to one exit country. An empty
-    country means "any country, nearest first".
-    """
-    if not isinstance(sel, dict):
-        return {"version": 1, "mode": MODE_AUTO}
-    mode = str(sel.get("mode") or "").strip().lower()
-    if mode not in _MODES:
-        mode = MODE_AUTO
-    out = {"version": 1, "mode": mode}
-    group = sel.get("group")
-    if isinstance(group, str) and group.strip():
-        out["group"] = group.strip()
-    profile = sel.get("profile")
-    if not (isinstance(profile, str) and profile.strip()):
-        profile = sel.get("profile_id")
-    if isinstance(profile, str) and profile.strip():
-        out["profile"] = profile.strip()
-    country = str(sel.get("country") or "").strip().upper()
-    if out.get("group", "").lower() == GROUP_PROTON.lower() and _COUNTRY_CODE_RE.fullmatch(country):
-        out["country"] = country
-    # One subscription's nodes inside an imported group: the «Nova» choice of the primary slot.
-    subscription = str(sel.get("subscription") or "").strip().lower()
-    if (out.get("group", "").lower() in (GROUP_CUSTOM.lower(), GROUP_VLESS.lower())
-            and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", subscription)):
-        out["subscription"] = subscription
-    return out
+    return nova_native.call("normalize_selection", {
+        "selection": sel if isinstance(sel, dict) else None,
+    })
 
 
 def record_country(record):
-    """Exit country of a profile when its name states one (`AWG Proton/NL-FREE-128` -> NL), else ""."""
     if not isinstance(record, dict) or record.get("group") != GROUP_PROTON:
         return ""
-    match = _PROTON_COUNTRY_NAME_RE.fullmatch(str(record.get("name") or ""))
-    return match.group(1).upper() if match else ""
+    return nova_native.call("proton_country_of", {"name": str(record.get("name") or "")})
 
 
 def proton_countries(profiles):
-    """Countries that valid Proton profiles actually exist for (unordered set)."""
     return {
         country
         for country in (record_country(r) for r in (profiles or []) if isinstance(r, dict) and r.get("valid"))
@@ -1368,7 +1135,6 @@ def proton_countries(profiles):
 
 
 def load_selection(base_dir):
-    """The persisted choice; a missing or corrupt file means `{"version":1,"mode":"auto"}`."""
     try:
         with open(selection_path(base_dir), "rb") as handle:
             data = handle.read(65536)
@@ -1379,26 +1145,9 @@ def load_selection(base_dir):
 
 
 def save_selection(base_dir, sel):
-    """Persist a selection atomically (tmp + fsync + os.replace). Returns what was written; raises OSError.
-
-    Blocking I/O: the fsync, plus up to ~0.5 s of retries while an indexer, antivirus or a
-    concurrent reader holds the target. Never call it on the Tk thread — save from the worker
-    that applies the selection.
-    """
     payload = normalize_selection(sel)
     _atomic_write_json(selection_path(base_dir), payload)
     return payload
-
-
-def _match_group(value):
-    text = str(value or "").strip()
-    for group in GROUPS:
-        if group == text:
-            return group
-    for group in GROUPS:
-        if group.lower() == text.lower():
-            return group
-    return ""
 
 
 def group_empty_message(group):
@@ -1406,193 +1155,22 @@ def group_empty_message(group):
 
 
 def resolve_effective_selection(sel, profiles):
-    """What the connect path should honour right now -> {"mode","group","profile_id","reason"}.
-
-    A deleted profile behaves as its group and an empty group stays a group (I1); neither is
-    persisted. Only a selection that cannot name a real group falls back to auto.
-    """
-    raw_mode = str((sel or {}).get("mode") or "").strip().lower() if isinstance(sel, dict) else ""
-    normalized = normalize_selection(sel)
-    mode = normalized["mode"]
-    records = list(profiles or [])
-
-    if mode == MODE_PROFILE:
-        wanted = normalized.get("profile", "")
-        record = next((r for r in records if r.get("id") == wanted), None)
-        if record is None and wanted:
-            record = next((r for r in records if str(r.get("id", "")).lower() == wanted.lower()), None)
-        if record is not None:
-            return {
-                "mode": MODE_PROFILE,
-                "group": record.get("group", ""),
-                "profile_id": record["id"],
-                "reason": "" if record.get("valid") else REASON_PROFILE_INVALID,
-            }
-        group = _match_group(wanted.partition("/")[0]) if "/" in wanted else ""
-        if group:
-            return {"mode": MODE_GROUP, "group": group, "profile_id": "", "reason": REASON_PROFILE_DELETED}
-        return {"mode": MODE_AUTO, "group": "", "profile_id": "", "reason": REASON_PROFILE_DELETED}
-
-    if mode == MODE_GROUP:
-        group = _match_group(normalized.get("group", ""))
-        if not group:
-            return {"mode": MODE_AUTO, "group": "", "profile_id": "", "reason": REASON_UNKNOWN_GROUP}
-        members = [r for r in nova_proxy.group_records(records, group) if r.get("valid") and not _is_legacy_seed_copy(r)]
-        subscription = normalized.get("subscription", "")
-        if subscription:
-            members = [r for r in members if r.get("subscription") == subscription]
-        effective = {
-            "mode": MODE_GROUP,
-            "group": group,
-            "profile_id": "",
-            "reason": "" if members else REASON_GROUP_EMPTY,
-        }
-        if subscription:
-            effective["subscription"] = subscription
-        country = normalized.get("country", "") if group == GROUP_PROTON else ""
-        if country:
-            # A country is part of the explicit choice (I1): no profiles there means no profiles,
-            # not "some other country".
-            effective["country"] = country
-            if members and not any(record_country(r) == country for r in members):
-                effective["reason"] = REASON_COUNTRY_EMPTY
-        return effective
-
-    reason = REASON_UNKNOWN_MODE if raw_mode and raw_mode not in _MODES else ""
-    return {"mode": MODE_AUTO, "group": "", "profile_id": "", "reason": reason}
+    return nova_native.call("resolve_effective_selection", {
+        "selection": sel if isinstance(sel, dict) else None,
+        "profiles": [_record_summary(r) for r in (profiles or []) if isinstance(r, dict) and r.get("id")],
+    })
 
 
-# --------------------------------------------------------------------------------------------
-# Attempt plans
-
-
-# "vless" remains the persisted userspace-proxy backend identifier for compatibility.
 _BACKEND_BY_KIND = {KIND_MASQUE: BACKEND_MASQUE, KIND_VLESS: BACKEND_VLESS, KIND_PROXY: BACKEND_VLESS}
 
 
-def _attempt(record):
+def _attempt(record, proton_port=None):
+    if is_generated_proton(record):
+        from nova_proton import DEFAULT_PORT
+
+        record = dict(record, proton_port=proton_port or DEFAULT_PORT)
     backend = _BACKEND_BY_KIND.get(record.get("kind"), BACKEND_AWG)
     return {"backend": backend, "profile": record}
-
-
-_LEGACY_COPY_RE = re.compile(r"(?i)(.+) \(legacy(?: [0-9]+)?\)")
-
-
-def _is_legacy_seed_copy(record):
-    """`WARPv1_2 (legacy).conf`: an old install's shipped seed kept by migration because it differed.
-
-    It stays listed and can be chosen as a profile, but automatic plans (auto, group) skip it:
-    otherwise every upgrade could double the Cloudflare round-robin with stale seeds.
-    """
-    if record.get("group") != GROUP_CLOUDFLARE:
-        return False
-    match = _LEGACY_COPY_RE.fullmatch(str(record.get("name", "")))
-    return bool(match and _BUNDLED_NAME_RE.fullmatch(match.group(1)))
-
-
-def _generated_metrics(generated_state, record):
-    profiles = generated_state.get("profiles") if isinstance(generated_state, dict) else None
-    entry = {}
-    if isinstance(profiles, dict):
-        entry = profiles.get(record["name"]) or profiles.get(record["id"]) or {}
-    if not isinstance(entry, dict):
-        entry = {}
-    return _as_int(entry.get("failures"), 0), _as_float(entry.get("rtt_ms"), float("inf"))
-
-
-def _stats_failures(stats, record):
-    entry = stats.get(record["id"]) if isinstance(stats, dict) else None
-    return _as_int(entry.get("fail"), 0) if isinstance(entry, dict) else 0
-
-
-def _endpoint_is_name(record):
-    """True when the profile's Endpoint is a host name rather than an address literal.
-
-    Three of the shipped seeds point at `engage.cloudflareclient.com` instead of an address. A name
-    has to be resolved before the tunnel can even be attempted, and when that resolution is the
-    thing being blocked the attempt does not fail fast — Nova Android measured one such first
-    attempt at **83 seconds instead of 6** and moved its name-addressed profiles to the tail for
-    exactly this reason. The connect budget here is 10 s per profile, so three of them at the head
-    of the very first pass is half a minute before anything that can work is tried.
-    """
-    host = _split_endpoint(str((record or {}).get("endpoint") or ""))
-    if not host:
-        return False
-    try:
-        ipaddress.ip_address(host[0])
-    except ValueError:
-        return True
-    return False
-
-
-def _identity_round_robin(records, preferred_id=""):
-    """nova.pyw `_get_ordered_awg_profiles`: one profile per identity per pass, preferred first.
-
-    Inside that, a profile whose Endpoint is a name goes behind the literals of its own identity
-    (see `_endpoint_is_name`). Everything else about the order is unchanged: the pre-sort is by
-    lowercased name, as nova.pyw did (not natural order), and it decides both the bucket order and
-    the draw order inside a bucket.
-    """
-    ordered_input = sorted(
-        records,
-        key=lambda r: (_endpoint_is_name(r), str(r.get("name", "")).lower()),
-    )
-    buckets = {}
-    for record in ordered_input:
-        buckets.setdefault(record.get("identity"), []).append(record)
-    ordered = []
-    remaining = True
-    while remaining:
-        remaining = False
-        for bucket in buckets.values():
-            if bucket:
-                ordered.append(bucket.pop(0))
-                if bucket:
-                    remaining = True
-    _move_to_front(ordered, preferred_id)
-    return ordered
-
-
-def _record_matches_preferred(record, preferred_id):
-    if not preferred_id:
-        return False
-    if "/" in preferred_id:
-        return str(record.get("id", "")).lower() == preferred_id.lower()
-    # A bare stem is the pre-1.39 `preferred_profile`; it always meant the Cloudflare pool.
-    return record.get("group") == GROUP_CLOUDFLARE and str(record.get("name", "")).lower() == preferred_id.lower()
-
-
-def _move_to_front(records, preferred_id):
-    for index, record in enumerate(records):
-        if _record_matches_preferred(record, preferred_id):
-            records.insert(0, records.pop(index))
-            return True
-    return False
-
-
-def _cloudflare_segments(records, preferred_id, generated_state):
-    """(lead, pool, rest): healthy own profiles by rtt, the shared/bundled pool, own profiles that failed."""
-    generated = [r for r in records if r["origin"] == ORIGIN_GENERATED]
-    pool = [r for r in records if r["origin"] != ORIGIN_GENERATED]  # bundled seeds + hand-dropped confs
-
-    def generated_key(record):
-        failures, rtt = _generated_metrics(generated_state, record)
-        return (failures, rtt, natural_key(record["name"]))
-
-    healthy = sorted((r for r in generated if _generated_metrics(generated_state, r)[0] == 0), key=generated_key)
-    lead = healthy[:AUTO_GENERATED_LEAD_LIMIT]
-    lead_ids = {r["id"] for r in lead}
-    rest = sorted((r for r in generated if r["id"] not in lead_ids), key=generated_key)
-    return lead, _identity_round_robin(pool, preferred_id), rest
-
-
-def _cloudflare_order(records, preferred_id, generated_state):
-    lead, pool, rest = _cloudflare_segments(records, preferred_id, generated_state)
-    return lead + pool + rest
-
-
-def _stats_order(records, stats):
-    return sorted(records, key=lambda r: (_stats_failures(stats, r), natural_key(r["name"])))
 
 
 def _stats_entry(stats, record):
@@ -1600,30 +1178,7 @@ def _stats_entry(stats, record):
     return entry if isinstance(entry, dict) else {}
 
 
-def _proton_liveness_rank(entry, now):
-    """0: answered our handshake at its latest probe (and no start failed after that), or carried traffic
-    after a silent probe; 2: silent at a probe younger than PROTON_PROBE_MEMORY_SEC and nothing has worked
-    since; 1: never probed, the probe is too old to mean anything, or it answered and the tunnel then failed."""
-    probe_ok = _as_float(entry.get("hs_ok_at"), 0.0)
-    probe_fail = _as_float(entry.get("hs_fail_at"), 0.0)
-    latest = max(probe_ok, probe_fail)
-    if not latest or not 0 <= now - latest < PROTON_PROBE_MEMORY_SEC:
-        return 1
-    last_ok = _as_float(entry.get("last_ok_at"), 0.0)
-    if probe_ok >= probe_fail:
-        # A start that failed after the answer proves the handshake, not the data path: no lead for it.
-        last_fail = _as_float(entry.get("last_fail_at"), 0.0)
-        return 0 if probe_ok > last_fail or last_ok >= last_fail else 1
-    return 0 if last_ok > probe_fail else 2
-
-
 def proton_liveness(records, stats, now=None, memory=PROTON_ISSUE_MEMORY_SEC):
-    """`{entry_ip: ms, or None}` of the Proton profiles this install has evidence about, for a re-issue.
-
-    Evidence is this install's own: tunnels that carried traffic and pre-start handshakes (never a
-    probe run for its own sake). The latest piece younger than `memory` decides: a success gives the
-    node's distance (or 0 when unknown), a failure gives None. Nodes without evidence are left out.
-    """
     from nova_latency import endpoint_host
 
     now = time.time() if now is None else float(now)
@@ -1643,252 +1198,120 @@ def proton_liveness(records, stats, now=None, memory=PROTON_ISSUE_MEMORY_SEC):
             continue
         if good >= bad:
             rtt = _as_int(entry.get("rtt_ms"), 0)
-            # A proven node with no measured distance still goes first, behind the measured ones.
             liveness[host] = rtt if rtt > 0 else PROTON_UNKNOWN_DISTANCE_MS
         else:
             liveness.setdefault(host, None)
     return liveness
 
 
-def _proton_order(records, stats, now=None):
-    """Proton connect queue: handshake liveness, then attempt outcomes, then distance.
-
-    First key -- the latest WireGuard handshake probe (`_proton_liveness_rank`): a node that answered
-    goes before an unprobed one, a node silent on every probed port goes last. Then Nova Android G207:
-    0. nodes whose latest success is newer than their latest failure;
-    1. untried nodes, and nodes whose failure is older than PROTON_FAILURE_MEMORY_SEC;
-    2. recently failed nodes, the oldest failure first.
-    Inside a bucket the nearest node (`rtt_ms`: handshake time, or TCP 443 connect time when only
-    that was measured) goes first; unmeasured ones after, and lifetime failures break the remaining ties.
-    """
-    now = time.time() if now is None else float(now)
-
-    def key(record):
-        entry = _stats_entry(stats, record)
-        last_ok = _as_float(entry.get("last_ok_at"), 0.0)
-        last_fail = _as_float(entry.get("last_fail_at"), 0.0)
-        rtt = _as_float(entry.get("rtt_ms"), float("inf"))
-        if last_ok and last_ok >= last_fail:
-            bucket, tiebreak = 0, 0.0
-        elif last_fail and last_fail > last_ok and 0 <= now - last_fail < PROTON_FAILURE_MEMORY_SEC:
-            bucket, tiebreak = 2, last_fail
-        else:
-            bucket, tiebreak = 1, 0.0
-        return (_proton_liveness_rank(entry, now), bucket, tiebreak, rtt, _stats_failures(stats, record),
-                natural_key(record["name"]))
-
-    return sorted(records, key=key)
-
-
-# A node that has not been reached in this long is no longer evidence of anything: public VLESS
-# nodes are rented, moved and filtered constantly.
 VLESS_MEMORY_SEC = 24 * 3600
 
 
-def _vless_order(records, stats, now=None):
-    """The order «Подключить группу» walks a VLESS group in.
-
-    Public free nodes are mostly dead — measured 2026-09-20 over the largest Russian-reachable
-    aggregator: 55 % of nodes answered TCP at all and **4 of 60 of those carried real traffic**.
-    Walking such a list in name order would try dozens of corpses before the first live node, so
-    what this install has actually reached decides: a node that worked recently first, then the
-    ones that answered a latency probe (nearest first), then the never-tried, and the ones that
-    failed since their last success last of all. Evidence older than a day is ignored rather than
-    trusted, because a node that worked yesterday is a coin toss today.
-    """
-    now = time.time() if now is None else float(now)
-
-    def key(record):
-        entry = _stats_entry(stats, record)
-        last_ok = _as_float(entry.get("last_ok_at"), 0.0)
-        last_fail = _as_float(entry.get("last_fail_at"), 0.0)
-        fresh_ok = last_ok and 0 <= now - last_ok < VLESS_MEMORY_SEC and last_ok >= last_fail
-        rtt = entry.get("rtt_ms")
-        rtt_at = _as_float(entry.get("rtt_at"), 0.0)
-        fresh_rtt = rtt is not None and rtt_at and 0 <= now - rtt_at < VLESS_MEMORY_SEC
-        if fresh_ok:
-            bucket = 0
-        elif fresh_rtt:
-            bucket = 1
-        elif not last_fail:
-            bucket = 2
-        else:
-            bucket = 3
-        distance = int(rtt) if fresh_rtt else PROTON_UNKNOWN_DISTANCE_MS
-        # Inside a bucket: nearest first, then the least recently failed, then by name so the order
-        # is stable between runs and the window does not reshuffle under the owner's hand.
-        return (bucket, distance, last_fail, natural_key(record["name"]))
-
-    return sorted(records, key=key)
-
-
-def _masque_locked_out(record, stats, now):
-    """True while «Авто» should not guess this MASQUE profile (see AUTO_MASQUE_FAILURE_LIMIT)."""
-    entry = _stats_entry(stats, record)
-    streak = _as_int(entry.get("fail_streak"), 0)
-    last_fail = _as_float(entry.get("last_fail_at"), 0.0)
-    return streak >= AUTO_MASQUE_FAILURE_LIMIT and 0 <= now - last_fail < AUTO_MASQUE_LOCKOUT_SEC
-
-
-def _front(records, preferred_id):
-    ordered = list(records)
-    _move_to_front(ordered, preferred_id)
-    return ordered
-
-
-def _contains_preferred(records, preferred_id):
-    return any(_record_matches_preferred(r, preferred_id) for r in records)
-
-
 def build_attempt_plan(profiles, sel, *, preferred_id="", generated_state=None, stats=None, now=None):
-    """Ordered attempts: `[{"backend": "awg"|"masque"|"vless"|"warp-cli", "profile": record|None}]`.
-
-    Own profiles -- issued for this install (generated WARP, Proton, MASQUE) -- always go before the
-    shared seeds everyone got with the installer (owner's rule: switch to personal profiles whenever
-    a switch happens at all). A .conf dropped into the Cloudflare folder by hand stays in the seeds'
-    round-robin, as it always did: its identity may well be a seed's. `preferred_id` is the last profile that carried traffic: it goes first
-    before the regular Auto ladder. Without a remembered profile own Cloudflare (CF AWG) leads auto.
-
-    auto:    own Cloudflare (healthy, by rtt, <=12) -> shared Cloudflare seeds (identity round-robin)
-             -> own Cloudflare that failed -> MASQUE (skipped after repeated failures) -> Proton
-             (<=10, connect queue) -> Custom/VLESS imported profiles (the Nova list excluded: it leads
-             the secondary ring) -> warp-cli (owner 2026-11-14: CF AWG > MASQUE > Proton > Custom,
-             <=AUTO_MODE_BUDGET_SEC per mode). A valid remembered profile precedes the entire ladder,
-             including an imported profile. Imported profiles ride at the end of the ladder at the
-             owner's request: a dead one costs at most its mode budget.
-    group:   that group only, never warp-cli; own profiles before seeds; Proton by the connect
-             queue, narrowed to `country` when the selection names one.
-    profile: exactly that profile.
-    Invalid records are never attempted. Migration's "WARPv… (legacy)" copies are attempted only
-    when chosen as the profile.
-    """
     records = [r for r in (profiles or []) if isinstance(r, dict) and r.get("id")]
-    effective = resolve_effective_selection(sel, records)
-    preferred = str(preferred_id or "").strip()
-    stats = stats if isinstance(stats, dict) else {}
-    now = time.time() if now is None else float(now)
-    valid = [r for r in records if r.get("valid") and not _is_legacy_seed_copy(r)]
-
-    def members(group):
-        return nova_proxy.group_records(valid, group)
-
-    if effective["mode"] == MODE_PROFILE:
-        record = next((r for r in records if r["id"] == effective["profile_id"]), None)
-        return [_attempt(record)] if record is not None and record.get("valid") else []
-
-    if effective["mode"] == MODE_GROUP:
-        group = effective["group"]
-        if group == GROUP_CLOUDFLARE:
-            # The preferred profile leads its own segment only: a seed never jumps over own profiles,
-            # and an own profile that has failed since stays behind the seeds, where failures go.
-            lead, pool, rest = _cloudflare_segments(members(group), preferred, generated_state)
-            ordered = _front(lead, preferred) + pool + _front(rest, preferred)
-        elif group == GROUP_PROTON:
-            country = effective.get("country", "")
-            group_members = [r for r in members(group) if not country or record_country(r) == country]
-            ordered = _front(_proton_order(group_members, stats, now), preferred)
-        elif group in (GROUP_VLESS, GROUP_CUSTOM):
-            group_members = members(group)
-            if effective.get("subscription"):
-                group_members = [r for r in group_members if r.get("subscription") == effective["subscription"]]
-            else:
-                # The built-in Nova list serves the secondary slot (owner 2026-11-14); it is reached by its
-                # own subscription or by pinning a node, never as part of the plain Custom group.
-                group_members = [r for r in group_members if r.get("subscription") != NOVA_LIST_SUBSCRIPTION]
-            ordered = _front(_vless_order(group_members, stats, now), preferred)
-        else:
-            ordered = _front(_stats_order(members(group), stats), preferred)
-        return [_attempt(r) for r in ordered]
-
-    lead, pool, rest = _cloudflare_segments(members(GROUP_CLOUDFLARE), preferred, generated_state)
-    masque = [r for r in _stats_order(members(GROUP_MASQUE), stats) if not _masque_locked_out(r, stats, now)]
-    proton = _proton_order(members(GROUP_PROTON), stats, now)
-    proton_head = proton[:AUTO_PROTON_LIMIT]
-    if not _contains_preferred(proton_head, preferred) and _contains_preferred(proton, preferred):
-        proton_head = _front(proton, preferred)[:AUTO_PROTON_LIMIT]
-    # Owner 2026-11-14: CF AWG > MASQUE > Proton > Custom, at most AUTO_MODE_BUDGET_SEC per mode.
-    # WARP is own Cloudflare, then the shared seeds, then own profiles that failed. Custom is the
-    # owner's imported profiles (the built-in Nova list is the secondary ring's first step, not this
-    # one's). Opera and Tor are the secondary slot's ring (D35); warp-cli stays the last resort.
-    custom = [r for r in _vless_order(members(GROUP_CUSTOM), stats, now)
-              if r.get("subscription") != NOVA_LIST_SUBSCRIPTION]
-    ordered = _front(lead, preferred)
-    ordered += pool  # the round-robin already put a preferred seed first among the seeds
-    ordered += _front(rest, preferred)
-    ordered += _front(masque, preferred)
-    ordered += _front(proton_head, preferred)
-    ordered += _front(custom, preferred)
-    plan = [_attempt(r) for r in ordered]
-    remembered = next((r for r in valid if r["id"] == preferred), None)
-    if remembered is not None:
-        # Auto resumes the exact profile that carried traffic; the normal ladder follows a failure.
-        plan = [_attempt(remembered)] + [a for a in plan if (a["profile"] or {}).get("id") != preferred]
-    plan.append({"backend": BACKEND_WARP_CLI, "profile": None})
+    by_id = {r["id"]: r for r in records}
+    raw = nova_native.call("build_attempt_plan", {
+        "profiles": [_record_summary(r) for r in records],
+        "selection": sel if isinstance(sel, dict) else None,
+        "preferred_id": str(preferred_id or "").strip(),
+        "generated_state": generated_state if isinstance(generated_state, dict) else None,
+        "stats": stats if isinstance(stats, dict) else {},
+        "now": float(time.time() if now is None else now),
+    })
+    explicit_port = normalize_proton_port(sel.get("port")) if isinstance(sel, dict) else None
+    plan = []
+    for item in raw:
+        pid = item.get("profile_id")
+        rec = by_id.get(pid) if isinstance(pid, str) and pid else None
+        if rec is not None and rec.get("group") == GROUP_PROTON:
+            use_port = item.get("proton_port") or explicit_port or 51820
+            rec = dict(rec, proton_port=int(use_port), proton_port_auto=(explicit_port is None))
+        attempt = {"backend": item.get("backend", BACKEND_AWG), "profile": rec}
+        if "region" in item:
+            attempt["region"] = item["region"]
+        if "entry" in item:
+            attempt["entry"] = item["entry"]
+        plan.append(attempt)
     return plan
 
 
 def auto_mode_of(attempt):
-    """Which «Авто» mode an attempt belongs to: "nova", "masque", "warp", "proton", "custom" or ""."""
     if not isinstance(attempt, dict):
         return ""
-    backend = attempt.get("backend")
-    if backend == BACKEND_NOVA_LIST:
-        return "nova"
-    if backend == BACKEND_WARP_CLI:
-        return "warp"
-    record = attempt.get("profile") if isinstance(attempt.get("profile"), dict) else {}
-    group = record.get("group")
-    if group == GROUP_MASQUE:
-        return "masque"
-    if group == GROUP_CLOUDFLARE:
-        return "warp"
-    if group == GROUP_PROTON:
-        return "proton"
-    if record.get("subscription") == NOVA_LIST_SUBSCRIPTION:
-        return "nova"
-    if group in (GROUP_CUSTOM, GROUP_VLESS):
-        return "custom"
-    return ""
+    return nova_native.call("auto_mode_of", {"attempt": _attempt_summary(attempt)})
 
 
 def auto_modes_missing(plan):
-    """The «Авто» modes the plan holds nothing for, in AUTO_MODE_ORDER (Nova's step counts as Nova)."""
-    present = {auto_mode_of(a) for a in (plan or []) if isinstance(a, dict)
-               and (isinstance(a.get("profile"), dict) or a.get("backend") == BACKEND_NOVA_LIST)}
-    return [mode for mode in AUTO_MODE_ORDER if mode not in present]
+    return nova_native.call("auto_modes_missing", {
+        "plan": [_attempt_summary(a) for a in (plan or []) if isinstance(a, dict)],
+    })
 
 
 def build_recovery_plan(plan, failed_id, budget=DEFAULT_RECOVERY_BUDGET):
-    """Next attempts after `failed_id` died: its identity-mates last, warp-cli excluded.
+    by_id = {
+        a["profile"]["id"]: a
+        for a in (plan or [])
+        if isinstance(a, dict) and isinstance(a.get("profile"), dict) and a["profile"].get("id")
+    }
+    raw = nova_native.call("build_recovery_plan", {
+        "plan": [_attempt_summary(a) for a in (plan or []) if isinstance(a, dict)],
+        "failed_id": str(failed_id or ""),
+        "budget": max(0, _as_int(budget, DEFAULT_RECOVERY_BUDGET)),
+    })
+    out = []
+    for item in raw:
+        pid = item["profile"].get("id") if isinstance(item.get("profile"), dict) else item.get("profile_id")
+        if isinstance(pid, str) and pid in by_id:
+            out.append(by_id[pid])
+    return out
 
-    The failed profile itself is dropped -- except a Proton one, which goes first: a Proton tunnel
-    dies with its flow (the node's entry balances flows over servers, and a new local port reaches
-    the key again), the connect path probes the node before starting it, so a node that is really
-    gone costs a few seconds, and one that is fine comes back on the nearest server instead of a
-    farther one.
-    """
-    entries = [a for a in (plan or []) if isinstance(a, dict) and isinstance(a.get("profile"), dict)
-               and a.get("backend") != BACKEND_WARP_CLI]
-    failed_id = str(failed_id or "")
-    failed_attempt = next((a for a in entries if a["profile"].get("id") == failed_id), None)
-    failed = failed_attempt["profile"] if failed_attempt else None
-    identity = failed.get("identity") if failed else None
-    others, mates = [], []
-    for attempt in entries:
-        if attempt["profile"].get("id") == failed_id:
-            continue
-        if identity and attempt["profile"].get("identity") == identity:
-            mates.append(attempt)
-        else:
-            others.append(attempt)
-    # The failed profile goes first when it is Proton (the reason is in the docstring) and when it
-    # is the only candidate there is. An explicit group of one used to get an empty recovery plan:
-    # the tunnel died, the watchdog had nothing to try, and the choice stayed dead until something
-    # else triggered a start. Retrying the one profile is not a great answer, but it is the only
-    # one, and a tunnel dies for reasons a restart often clears.
-    alone = failed is not None and not others and not mates
-    head = [failed_attempt] if failed is not None and (failed.get("group") == GROUP_PROTON or alone) else []
-    return (head + others + mates)[:max(0, _as_int(budget, DEFAULT_RECOVERY_BUDGET))]
+
+def is_generated_proton(record):
+    return record.get("group") == GROUP_PROTON and record.get("origin") == ORIGIN_GENERATED
+
+
+def strip_ipv6_csv(value):
+    """Drop IPv6 entries from a comma-separated Address/DNS/AllowedIPs value; keep original if none remain."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    ipv4 = [part.strip() for part in raw.split(",") if part.strip() and ":" not in part]
+    return ", ".join(ipv4) if ipv4 else raw
+
+
+def proton_awg_runtime_profile(record, parsed):
+    """Apply the generator template, IPv4-only inner config, and slot port to Proton profiles."""
+    if not isinstance(record, dict) or record.get("group") != GROUP_PROTON:
+        return parsed
+    port = normalize_proton_port(record.get("proton_port"))
+    if port and is_generated_proton(record):
+        import nova_proton
+        from nova_latency import endpoint_host
+
+        peer = parsed["peer"]
+        iface = parsed["interface"]
+        host = endpoint_host(peer.get("endpoint"))
+        if host and peer.get("publickey") and iface.get("privatekey"):
+            node = {"entry_ip": host, "peer_public_key": peer["publickey"]}
+            return parse_awg_conf(nova_proton.build_proton_conf(iface["privatekey"], node, port))
+
+    from nova_latency import endpoint_host
+
+    iface = dict(parsed.get("interface") or {})
+    peer = dict(parsed.get("peer") or {})
+    for key in ("address", "dns"):
+        if iface.get(key):
+            iface[key] = strip_ipv6_csv(iface[key])
+    if peer.get("allowedips"):
+        peer["allowedips"] = strip_ipv6_csv(peer["allowedips"])
+    if port:
+        host = endpoint_host(peer.get("endpoint"))
+        if host:
+            peer["endpoint"] = f"[{host}]:{int(port)}" if ":" in host else f"{host}:{int(port)}"
+    out = dict(parsed)
+    out["interface"] = iface
+    out["peer"] = peer
+    return out
 
 
 def handshake_probe_target(record):
@@ -1901,7 +1324,8 @@ def handshake_probe_target(record):
         return None
     import nova_wg_probe  # lazy: listing and plans never need the crypto
 
-    return nova_wg_probe.target_from_parsed(parse_awg_conf(data.decode("utf-8", errors="ignore")))
+    parsed = parse_awg_conf(data.decode("utf-8", errors="ignore"))
+    return nova_wg_probe.target_from_parsed(proton_awg_runtime_profile(record, parsed))
 
 
 # --------------------------------------------------------------------------------------------

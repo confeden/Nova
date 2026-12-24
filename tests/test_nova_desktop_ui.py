@@ -616,3 +616,85 @@ class DesktopSceneTests(unittest.TestCase):
             canvas.destroy()
             namespace["_ROUND_RECT_IMG_CACHE"].clear()
             namespace["_ROUND_OUTLINE_IMG_CACHE"].clear()
+
+
+class LogWindowSizeTests(unittest.TestCase):
+    def test_normalize_log_size_clamps_collapsed_and_invalid_values_to_default(self):
+        self.assertEqual(ui.normalize_log_size("120x1+3130+32"), (700, 450))
+        self.assertEqual(ui.normalize_log_size("1x1+0+0"), (700, 450))
+        self.assertEqual(ui.normalize_log_size("500x300"), (700, 450))
+        self.assertEqual(ui.normalize_log_size("900x600+10+20"), (900, 600))
+        self.assertEqual(ui.normalize_log_size("900x300"), (900, 450))
+        for invalid in (None, "", "bad"):
+            self.assertEqual(ui.normalize_log_size(invalid), (700, 450))
+
+    def test_valid_log_geometry_rejects_collapsed_sizes(self):
+        for bad in ("1x1+0+0", "120x1+3130+32", "399x450+0+0", "700x199+0+0"):
+            self.assertFalse(ui.valid_log_geometry(bad), bad)
+        for good in ("400x200+10+20", "700x450+100+50", "700x450"):
+            self.assertTrue(ui.valid_log_geometry(good), good)
+
+    def test_transient_log_toplevel_created_while_root_withdrawn_opens_at_default_size(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            raise unittest.SkipTest(f"Tk cannot create a window: {error}")
+        try:
+            root.withdraw()
+            root.geometry("560x420+200+200")
+            root.update()
+
+            lw, lh = ui.normalize_log_size("120x1+3130+32")
+            log_win = tk.Toplevel(root)
+            log_win.minsize(ui.MIN_LOG_WIDTH, ui.MIN_LOG_HEIGHT)
+            log_win.geometry(f"{lw}x{lh}")
+            log_win.withdraw()
+            log_win.transient(root)
+            log_win.geometry(f"{lw}x{lh}+760+200")
+            log_win.update_idletasks()
+
+            root.deiconify()
+            root.update()
+            ui.reveal_window(log_win, delay=10)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                root.update()
+                if log_win.state() == "normal" and float(log_win.attributes("-alpha")) >= 0.99:
+                    break
+                time.sleep(0.01)
+
+            self.assertEqual(log_win.state(), "normal")
+            self.assertGreaterEqual(log_win.winfo_width(), 700)
+            self.assertGreaterEqual(log_win.winfo_height(), 450)
+        finally:
+            root.destroy()
+
+    def test_nova_pyw_log_window_guards_and_startup_order(self):
+        source = (Path(__file__).resolve().parents[1] / "nova.pyw").read_text(encoding="utf-8-sig")
+        tree = ast.parse(source)
+        funcs = {
+            node.name: ast.get_source_segment(source, node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name in {
+                "ensure_log_window_created",
+                "align_log_window_to_main",
+                "save_log_size",
+                "_persist_geometry",
+                "on_closing",
+            }
+        }
+        self.assertIn("normalize_log_size", funcs["ensure_log_window_created"])
+        self.assertIn("log_window.minsize", funcs["ensure_log_window_created"])
+        self.assertIn("normalize_log_size", funcs["align_log_window_to_main"])
+        self.assertIn('state()) != "normal"', funcs["save_log_size"])
+        self.assertIn("valid_log_geometry", funcs["save_log_size"])
+        self.assertIn("valid_log_geometry", funcs["_persist_geometry"])
+        self.assertIn('state()) == "normal"', funcs["on_closing"])
+        self.assertIn(">= 400", funcs["on_closing"])
+        self.assertIn(">= 200", funcs["on_closing"])
+
+        deiconify_pos = source.index("root.deiconify()", source.index("ARGS_PARSED.get('minimized'"))
+        show_log_pos = source.index("show_log_window()", source.index("ARGS_PARSED.get('minimized'"))
+        self.assertGreater(show_log_pos, deiconify_pos)
+

@@ -6,9 +6,13 @@ background under the mask (blur) and lays the RGBA on top; frost() does the same
 Shapes are drawn at 3x and filtered down so the edges are smooth on any scale.
 """
 
+from collections import OrderedDict
 import math
+import threading
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+import nova_native
 
 SUPERSAMPLE = 3
 # Smoky glass: a dark veil keeps light text readable over any texture, the white sheen reads as frosting.
@@ -17,10 +21,12 @@ SHEEN_TOP, SHEEN_BOTTOM = 30, 4
 RIM = 56
 FROST_RADIUS = 5
 
+_PLATE_CACHE = OrderedDict()
+_PLATE_CACHE_LOCK = threading.Lock()
+_PLATE_CACHE_LIMIT = 128
+
 
 def _shape(width, height, radius, inset=0):
-    """L mask of a rounded rectangle, smooth edges. Exact area coverage (box reduction, no ringing) at 8x for small
-    plates and 4x for big cards: 3x with a Lanczos filter left only 9 edge levels and a stair-stepped, dotted rim."""
     k = 8 if width * height <= 90000 else SUPERSAMPLE + 1
     mask = Image.new("L", (width * k, height * k), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
@@ -29,12 +35,8 @@ def _shape(width, height, radius, inset=0):
     return mask.reduce(k)
 
 
-def plate_image(width, height, radius, tint=None, scale=1.0):
-    """(RGBA, L) of one glass plate. tint is an (r, g, b, alpha) colour poured over the veil (accent buttons)."""
-    width, height = max(2, int(width)), max(2, int(height))
-    radius = max(1, min(int(radius), width // 2, height // 2))
+def _render_plate_pil(width, height, radius, base, rim_width):
     shape = _shape(width, height, radius)
-    base = VEIL if tint is None else tuple(tint)
     layer = Image.new("RGBA", (width, height), base[:3] + (0,))
     layer.putalpha(shape.point(lambda value: value * base[3] // 255))
     sheen = Image.new("L", (1, height))
@@ -43,12 +45,51 @@ def plate_image(width, height, radius, tint=None, scale=1.0):
     white = Image.new("RGBA", (width, height), (255, 255, 255, 0))
     white.putalpha(sheen)
     layer = Image.alpha_composite(layer, white)
-    rim_width = max(1, round(scale))
     inner = _shape(width, height, radius, inset=rim_width)
     rim = ImageChops.subtract(shape, inner).point(lambda value: value * RIM // 255)
     edge = Image.new("RGBA", (width, height), (255, 255, 255, 0))
     edge.putalpha(rim)
     return Image.alpha_composite(layer, edge), shape
+
+
+def _plate_cached(width, height, radius, tint=None, scale=1.0):
+    width, height = max(2, int(width)), max(2, int(height))
+    radius = max(1, min(int(radius), width // 2, height // 2))
+    base = VEIL if tint is None else tuple(int(v) for v in tint[:4])
+    rim_width = max(1, round(scale))
+    key = (width, height, radius, None if tint is None else base, rim_width)
+    with _PLATE_CACHE_LOCK:
+        cached = _PLATE_CACHE.get(key)
+        if cached is not None:
+            _PLATE_CACHE.move_to_end(key)
+            return cached
+
+    pair = None
+    try:
+        native = nova_native.render_glass_plate(width, height, radius, None if tint is None else base, float(scale))
+        if native is not None:
+            rgba_bytes, mask_bytes = native
+            pair = (
+                Image.frombytes("RGBA", (width, height), rgba_bytes),
+                Image.frombytes("L", (width, height), mask_bytes),
+            )
+    except Exception:
+        pair = None
+    if pair is None:
+        pair = _render_plate_pil(width, height, radius, base, rim_width)
+
+    with _PLATE_CACHE_LOCK:
+        _PLATE_CACHE[key] = pair
+        _PLATE_CACHE.move_to_end(key)
+        while len(_PLATE_CACHE) > _PLATE_CACHE_LIMIT:
+            _PLATE_CACHE.popitem(last=False)
+    return pair
+
+
+def plate_image(width, height, radius, tint=None, scale=1.0):
+    """(RGBA, L) of one glass plate. tint is an (r, g, b, alpha) colour poured over the veil (accent buttons)."""
+    plate, shape = _plate_cached(width, height, radius, tint, scale)
+    return plate.copy(), shape.copy()
 
 
 def compose(size, shapes, scale=1.0):
@@ -60,7 +101,7 @@ def compose(size, shapes, scale=1.0):
         left, top, right, bottom = round(left), round(top), round(right), round(bottom)
         if right - left < 2 or bottom - top < 2:
             continue
-        plate, shape = plate_image(right - left, bottom - top, radius, tint, scale)
+        plate, shape = _plate_cached(right - left, bottom - top, radius, tint, scale)
         clip = (max(0, left), max(0, top), min(width, right), min(height, bottom))
         if clip[2] <= clip[0] or clip[3] <= clip[1]:
             continue

@@ -227,15 +227,18 @@ def parse_ready(line):
     return info, None
 
 
-def read_frame(buf, retries=3, _after_copy=None):
+def read_frame(buf, retries=4, _after_copy=None):
     """Copy the newest frame out of the mapping -> (seq, w, h, rgb bytes) or None.
 
-    Layout: [u64 seq][u32 w][u32 h][u32 stride][3 x u32] then RGB8 top-down; the writer bumps seq last.
-    The copy is accepted only when seq reads the same before and after it; a changed seq means the
-    writer published meanwhile, so the copy is repeated. `_after_copy` is a test hook.
+    Layout: [u64 seq][u32 w][u32 h][u32 stride][u32 reserved][u64 write_seq] then RGB8 top-down.
+    Odd `write_seq` (bit 0) indicates an in-flight writer copy (`P57` seqlock); `write_seq == 0` stays
+    compatible with writers that bump `seq` last. `_after_copy` is a test hook.
     """
     for _ in range(max(1, retries)):
-        seq, width, height, stride = struct.unpack_from("<QIII", buf, 0)
+        seq, width, height, stride, _res, wseq1 = struct.unpack_from("<QIIIIQ", buf, 0)
+        if wseq1 & 1:
+            time.sleep(0.0002)
+            continue
         if seq == 0 or width == 0 or height == 0:
             return None
         if stride != width * 3 or HEADER_SIZE + stride * height > len(buf):
@@ -244,7 +247,8 @@ def read_frame(buf, retries=3, _after_copy=None):
         if _after_copy is not None:
             _after_copy()
             _after_copy = None
-        if struct.unpack_from("<Q", buf, 0)[0] == seq:
+        seq2, _w2, _h2, _s2, _res2, wseq2 = struct.unpack_from("<QIIIIQ", buf, 0)
+        if not (wseq2 & 1) and seq2 == seq and wseq2 == wseq1:
             return seq, width, height, data
     return None
 
