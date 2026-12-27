@@ -32,7 +32,12 @@ APP_EXE = "Nova.exe"
 INSTALLER_EXE_VERSIONED = "NovaSetup-{version}.exe"
 ISS_TEMPLATE = "NovaInstaller.iss"
 SIGN_CERT_SUBJECT = "CN=Brent, O=Nova"
-SIGN_TIMESTAMP_URLS = ("http://timestamp.digicert.com", "http://timestamp.sectigo.com")
+SIGN_TIMESTAMP_URLS = (
+    "http://timestamp.digicert.com",
+    "http://timestamp.sectigo.com",
+    "http://timestamp.globalsign.com/tsa/r6advanced1",
+    "http://ts.ssl.com",
+)
 SIGN_OWN_BINARIES = (
     "Nova.exe",
     "resources/bin/nova-engine.exe",

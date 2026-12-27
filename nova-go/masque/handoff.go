@@ -44,11 +44,11 @@ import (
 
 const (
 	handoffBootstrapTimeout = 5 * time.Second
-	handoffSettleTimeout    = 1500 * time.Millisecond
+	handoffSettleTimeout    = 1000 * time.Millisecond
 	handoffMigrateTimeout   = 10 * time.Second
 	handoffMigrateTryBudget = 1800 * time.Millisecond
-	handoffProbeInterval    = 400 * time.Millisecond
-	handoffSTUNSettleDelay  = 120 * time.Millisecond
+	handoffProbeInterval    = 200 * time.Millisecond
+	handoffSTUNSettleDelay  = 60 * time.Millisecond
 	handoffSTUNIdleReopen   = 15 * time.Second
 	handoffFallbackEdge     = "162.159.198.2"
 )

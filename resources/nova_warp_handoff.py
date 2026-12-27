@@ -332,18 +332,47 @@ def probe_relay_endpoint(
 
 def pick_reachable_relay_endpoint(
     endpoints: Sequence[Tuple[str, int]],
-    timeout: float = 2.0,
+    timeout: float = 1.5,
     socks5_upstream: Optional[Tuple[str, int]] = None,
 ) -> Optional[Tuple[str, int]]:
-    """Return the first (host, port) from endpoints reachable over TLS, or None."""
+    """Return the first (host, port) from endpoints reachable over TLS (probed in parallel), or None."""
+    normalized: List[Tuple[str, int]] = []
     for item in (endpoints or ()):
         try:
-            host, port = str(item[0]), int(item[1])
+            normalized.append((str(item[0]), int(item[1])))
         except Exception:
             continue
-        if probe_relay_endpoint(host, port, timeout=timeout, socks5_upstream=socks5_upstream):
-            return host, port
-    return None
+    if not normalized:
+        return None
+    if len(normalized) == 1:
+        host, port = normalized[0]
+        return (host, port) if probe_relay_endpoint(host, port, timeout=timeout, socks5_upstream=socks5_upstream) else None
+
+    done = threading.Event()
+    lock = threading.Lock()
+    result: List[Optional[Tuple[str, int]]] = [None]
+    remaining = [len(normalized)]
+
+    def _worker(host: str, port: int) -> None:
+        ok = False
+        try:
+            ok = probe_relay_endpoint(host, port, timeout=timeout, socks5_upstream=socks5_upstream)
+        except Exception:
+            ok = False
+        with lock:
+            if ok and result[0] is None:
+                result[0] = (host, port)
+                done.set()
+            remaining[0] -= 1
+            if remaining[0] <= 0:
+                done.set()
+
+    for host, port in normalized:
+        t = threading.Thread(target=_worker, args=(host, port), daemon=True)
+        t.start()
+    done.wait(timeout=max(0.1, float(timeout) + 0.25))
+    with lock:
+        return result[0]
 
 
 def _read_http_head(sock: socket.socket, max_bytes: int = 16384) -> Tuple[bytes, bytes]:
