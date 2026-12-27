@@ -29,6 +29,10 @@ type session struct {
 	// sentPackets reports transport-level (datagram or TCP segment) counters for diagnostics.
 	sentPackets func() (sent, recv int64)
 
+	handoff       bool
+	handoffReader bool
+	handoffTarget atomic.Pointer[handoffDownlinkTarget]
+
 	rx, tx    atomic.Int64 // IP bytes through the tunnel
 	rxPackets atomic.Int64
 	// writeSince is the unix-nano start of a WritePacket still in progress (0 = none). The H2
@@ -213,6 +217,10 @@ func (u *uplink) run(bufSize int) error {
 
 // downlink forwards tunnel packets into the netstack until the session ends.
 func downlink(s *session, dev packetDevice, rxTotal *atomic.Int64, log *Logger) {
+	if s.handoffReader {
+		s.handoffTarget.Store(&handoffDownlinkTarget{dev: dev, rxTotal: rxTotal, log: log})
+		return
+	}
 	for {
 		pkt, err := s.ipConn.ReadPacketZeroCopy(true)
 		if err != nil {

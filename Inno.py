@@ -144,7 +144,7 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # ModuleNotFoundError. tests/test_installer_helper_imports.py walks the closure, so a new link cannot be forgotten.
 RESOURCE_ROOT_FILES = ("nova_native.py", "nova_routing_profiles.py", "nova_transport_plans.py", "nova_privacy.py",
                        "nova_temp_log.py", "nova_vpn_slots.py", "nova_dns_ai.py", "nova_exit_probe.py",
-                       "nova_unlisted_route.py", "nova_gpu.py", "nova_texture_thumbs.png")
+                       "nova_unlisted_route.py", "nova_warp_handoff.py", "nova_gpu.py", "nova_texture_thumbs.png")
 RESOURCE_SOURCE_DIR = "resources"
 ROOT_DOC_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md")
 # The proxy helpers (NovaWFP\proxy\tcp_proxy.py, udp_proxy.py) run as separate

@@ -69,9 +69,11 @@ type socksOptions struct {
 	reconnectDelay   time.Duration
 	reconnectBudget  int
 	stallTimeout     time.Duration
-	username         string
-	password         string
-	allowLAN         bool
+	username             string
+	password             string
+	allowLAN             bool
+	handshakeVia         string
+	handshakeViaFallback bool
 }
 
 func newSocksFlags(o *socksOptions) *flag.FlagSet {
@@ -109,6 +111,8 @@ func newSocksFlags(o *socksOptions) *flag.FlagSet {
 	fs.StringVar(&o.username, "username", "", "SOCKS username (needs --password)")
 	fs.StringVar(&o.password, "password", "", "SOCKS password (needs --username)")
 	fs.BoolVar(&o.allowLAN, "allow-lan", false, "permit a non-loopback --bind/--info")
+	fs.StringVar(&o.handshakeVia, "handshake-via", "", "foreign proxy URL (socks5:// or http://) for H3 QUIC handoff")
+	fs.BoolVar(&o.handshakeViaFallback, "handshake-via-fallback", true, "fall back to normal matrix walk if handoff fails")
 	return fs
 }
 
@@ -129,6 +133,11 @@ func (o *socksOptions) validate() error {
 	}
 	if (o.username == "") != (o.password == "") {
 		return errors.New("--username and --password must be given together")
+	}
+	if strings.TrimSpace(o.handshakeVia) != "" {
+		if _, err := parseHandoffProxy(o.handshakeVia); err != nil {
+			return err
+		}
 	}
 	if o.noTunnelV4 && o.noTunnelV6 {
 		return errors.New("--no-tunnel-ipv4 and --no-tunnel-ipv6 together leave no tunnel address")
@@ -316,10 +325,11 @@ type socksRuntime struct {
 	em      *events.Emitter
 	crypto  *Crypto
 	id      Identity
-	snis    []string
-	matrix  []dialSpec
-	dialOpt dialOptions
-	dnsList []netip.Addr
+	snis         []string
+	matrix       []dialSpec
+	dialOpt      dialOptions
+	dnsList      []netip.Addr
+	handoffProxy *handoffProxy
 
 	tunDev tun.Device
 	tunNet *netstack.Net
@@ -439,6 +449,12 @@ func (rt *socksRuntime) run(env *cliEnv) int {
 	if rt.dnsList, err = parseDNSList(o.dns); err != nil {
 		log.Error("bad DNS list", "err", err)
 		return emitExit(rt.em, ExitUsage, "usage", 0, err)
+	}
+	if strings.TrimSpace(o.handshakeVia) != "" {
+		if rt.handoffProxy, err = parseHandoffProxy(o.handshakeVia); err != nil {
+			log.Error("bad --handshake-via", "err", err)
+			return emitExit(rt.em, ExitUsage, "usage", 0, err)
+		}
 	}
 	ports := id.Ports
 	if strings.TrimSpace(o.ports) != "" {
@@ -609,7 +625,15 @@ func (rt *socksRuntime) supervise(ctx context.Context) int {
 			if !sleepCtx(ctx, o.reconnectDelay) {
 				return rt.finish(ctx, listener, t)
 			}
-			s, fail := rt.attempt(ctx, spec)
+			var (
+				s    *session
+				fail *dialOutcome
+			)
+			if rt.handoffProxy != nil && spec.transport == transportH3 && spec.endpoint.Addr().Is4() {
+				s, fail = rt.attemptHandoff(ctx, spec)
+			} else {
+				s, fail = rt.attempt(ctx, spec)
+			}
 			t.attempts++
 			if s != nil {
 				sess = s
@@ -676,6 +700,45 @@ func (rt *socksRuntime) finish(ctx context.Context, listener net.Listener, t *ta
 // --max-attempts is spent or --zero-rx-limit sessions stayed silent.
 func (rt *socksRuntime) walk(ctx context.Context) (*session, *tally) {
 	t := newTally()
+	if rt.handoffProxy != nil {
+		var h3Cells []dialSpec
+		for _, c := range rt.matrix {
+			if c.transport == transportH3 && c.endpoint.Addr().Is4() {
+				h3Cells = append(h3Cells, c)
+			}
+		}
+		if len(h3Cells) == 0 {
+			for _, c := range rt.matrix {
+				if c.endpoint.Addr().Is4() {
+					c.transport = transportH3
+					h3Cells = append(h3Cells, c)
+					break
+				}
+			}
+		}
+		handoffLimit := len(h3Cells)
+		if handoffLimit > 3 {
+			handoffLimit = 3
+		}
+		for i := 0; i < handoffLimit && t.attempts < rt.o.maxAttempts; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			spec := h3Cells[i]
+			spec.sni = rt.snis[rt.sniIndex%len(rt.snis)]
+			s, fail := rt.attemptHandoff(ctx, spec)
+			t.attempts++
+			if s != nil {
+				return s, t
+			}
+			t.add(fail.class)
+			rt.sniIndex++
+		}
+		if !rt.o.handshakeViaFallback || ctx.Err() != nil {
+			return nil, t
+		}
+		rt.log.Warn("handshake-via handoff failed; falling back to normal matrix walk", "proxy", rt.handoffProxy)
+	}
 	zeroRx := 0
 	for i := 0; t.attempts < rt.o.maxAttempts && len(rt.matrix) > 0; i++ {
 		if ctx.Err() != nil {
@@ -724,6 +787,61 @@ func (rt *socksRuntime) attempt(ctx context.Context, spec dialSpec) (*session, *
 		s, fail = dialH3(actx, spec, tlsConf, rt.dialOpt, rt.log)
 	}
 	if s != nil {
+		return rt.finishAttempt(ctx, n, spec, started, s)
+	}
+	rt.noteFailure(fail.class, fail.err)
+	errText := ""
+	if fail.err != nil {
+		errText = truncate(fail.err.Error(), 300)
+	}
+	fields := []events.Field{events.F("n", n), events.F("class", fail.class), events.F("stage", fail.stage),
+		events.F("ms", time.Since(started).Milliseconds()), events.F("sent", fail.sent), events.F("recv", fail.recv),
+		events.F("err", errText)}
+	if fail.status != 0 {
+		fields = append(fields, events.F("status", fail.status))
+	}
+	rt.em.Emit("fail", fields...)
+	rt.log.Info("attempt failed", "n", n, "spec", spec, "class", fail.class, "stage", fail.stage, "err", errText)
+	return nil, fail
+}
+
+func (rt *socksRuntime) attemptHandoff(ctx context.Context, spec dialSpec) (*session, *dialOutcome) {
+	n := rt.attemptN.Add(1)
+	rt.em.Emit("attempt", events.F("n", n), events.F("endpoint", spec.endpoint.String()),
+		events.F("transport", spec.transport), events.F("sni", spec.sni), events.F("handoff", true))
+	started := time.Now()
+	budget := rt.o.attemptTimeout + handoffBootstrapTimeout + handoffSettleTimeout + handoffMigrateTimeout
+	actx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	tlsConf, err := NewTLSConfig(rt.crypto, spec.sni, rt.o.allowCFSNI)
+	var (
+		s    *session
+		fail *dialOutcome
+	)
+	if err != nil {
+		fail = &dialOutcome{stage: StageDial, class: ClassConfig, err: err}
+	} else {
+		s, fail = dialH3Handoff(actx, spec, tlsConf, rt.handoffProxy, rt.id.IPv4, rt.dialOpt, rt.log)
+	}
+	if s != nil {
+		return rt.finishAttempt(ctx, n, spec, started, s)
+	}
+	rt.noteFailure(fail.class, fail.err)
+	errText := ""
+	if fail.err != nil {
+		errText = truncate(fail.err.Error(), 300)
+	}
+	rt.em.Emit("fail", events.F("n", n), events.F("class", fail.class), events.F("stage", fail.stage),
+		events.F("ms", time.Since(started).Milliseconds()), events.F("sent", fail.sent), events.F("recv", fail.recv),
+		events.F("handoff", true), events.F("err", errText))
+	rt.log.Info("handoff attempt failed", "n", n, "spec", spec, "proxy", rt.handoffProxy, "class", fail.class, "stage", fail.stage, "err", errText)
+	return nil, fail
+}
+
+func (rt *socksRuntime) finishAttempt(ctx context.Context, n int64, spec dialSpec, started time.Time, s *session) (*session, *dialOutcome) {
+	var fail *dialOutcome
+	{
 		rt.current.Store(s)
 		go downlink(s, rt.tunDev, &rt.rxTotal, rt.log)
 		// The probe gets its own budget from the CONNECT-IP answer on: a slow dial on a lossy path
@@ -735,7 +853,7 @@ func (rt *socksRuntime) attempt(ctx context.Context, spec dialSpec) (*session, *
 		if ok {
 			s.probeKind, s.probeRx = kind, probeRx
 			rt.log.Info("tunnel passed the data-plane probe", "n", n, "spec", spec, "probe", kind, "probe_rx", probeRx,
-				"ms", time.Since(started).Milliseconds())
+				"handoff", s.handoff, "ms", time.Since(started).Milliseconds())
 			return s, nil
 		}
 		rt.current.CompareAndSwap(s, nil)
@@ -794,6 +912,9 @@ func (rt *socksRuntime) markReady(s *session, reconnect bool) error {
 		events.F("connect_ms", s.handshakeMs), events.F("settings_ms", s.settingsMs), events.F("connectip_ms", s.connectIPMs),
 		events.F("probe", s.probeKind), events.F("probe_rx", s.probeRx), events.F("tunnel_ipv4", tunnelV4),
 		events.F("reconnect", reconnect),
+	}
+	if s.handoff {
+		fields = append(fields, events.F("handoff", true))
 	}
 	// File first, event second: whoever sees the event may read the file at once.
 	if rt.o.readyFile != "" {

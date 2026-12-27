@@ -337,6 +337,7 @@ import nova_list_pages
 import nova_port_holder
 import nova_route_verdicts
 import nova_unlisted_route
+import nova_warp_handoff
 import nova_direct_probe
 import nova_list_sync
 import nova_ai_region
@@ -1731,6 +1732,8 @@ try:
             self.masque_process = None
             self.masque_log_handle = None
             self.masque_active_profile_name = ""
+            self.masque_handoff_active = False
+            self.warp_status_hint = ""
             self.masque_ready_path = os.path.join(self.temp_dir, "masque-ready.json")
             self.masque_log_path = os.path.join(self.temp_dir, "nova-go-masque.log")
             # VLESS (bin/nova-xray.exe) is the third helper on the same port and the same contract:
@@ -2677,6 +2680,7 @@ try:
                     self.active_backend = "cloudflare"
                 self.awg_active_profile_name = ""
                 self.masque_active_profile_name = ""
+                self.masque_handoff_active = False
                 self.vless_active_profile_name = ""
                 self.active_profile_id = ""
                 self.active_profile_identity = ""
@@ -3390,6 +3394,26 @@ try:
             # An imported group is walked from the fastest node that answers, not from the file
             # order: a dead stranger node costs the full readiness budget to discover.
             plan = self._order_imported_group_by_latency(plan, effective, generation)
+            foreign_exit_on = False
+            try:
+                foreign_exit_on = bool(get_warp_foreign_exit_enabled())
+                if foreign_exit_on:
+                    masque_plan = nova_profiles.build_attempt_plan(
+                        nova_profiles.list_profiles(get_base_dir()),
+                        {"mode": nova_profiles.MODE_GROUP, "group": nova_profiles.GROUP_MASQUE},
+                    )
+                    updated_plan = nova_warp_handoff.prefer_masque_handoff_attempts(
+                        plan,
+                        masque_plan,
+                        foreign_exit=True,
+                        masque_backend=nova_profiles.BACKEND_MASQUE,
+                        cf_group=nova_profiles.GROUP_CLOUDFLARE,
+                    )
+                    if updated_plan is not plan and updated_plan != plan:
+                        plan = updated_plan
+                        self.log_func("[RU] [Cloudflare] Включён зарубежный Cloudflare — подключаем через MASQUE QUIC handoff.")
+            except Exception as e:
+                self.log_func(f"[RU] [Cloudflare] Ошибка подготовки MASQUE handoff: {e}")
             profile_attempts = [a for a in plan if isinstance(a.get("profile"), dict)]
             if _interrupted():
                 return _interrupted_outcome()
@@ -3482,12 +3506,19 @@ try:
                             missing_logged.add(backend)
                             self.log_func("[RU] [Diag] MASQUE пропущен: nova-go.exe не найден.")
                         continue
+                    self.warp_status_hint = (
+                        "Зарубежный Cloudflare: подготовка…"
+                        if foreign_exit_on
+                        else "Подключение к Cloudflare MASQUE…"
+                    )
                     if masque_total > 1:
                         self.log_func(f"[Profiles] MASQUE профиль {masque_idx}/{masque_total}: {profile_name}.")
                     else:
                         self.log_func(f"[Profiles] MASQUE профиль: {profile_name}.")
                     if self._run_profile_attempt(attempt, abort_generation=generation, explicit=explicit):
+                        self.warp_status_hint = ""
                         return "connected"
+                    self.warp_status_hint = ""
                 elif backend == nova_profiles.BACKEND_VLESS:
                     vless_idx += 1
                     if not os.path.isfile((self.nova_proxy_path if (profile.get("engine") == "mihomo" or profile.get("kind") == nova_profiles.KIND_PROXY and profile.get("engine") != "xray") else self.nova_xray_path)):
@@ -3500,6 +3531,8 @@ try:
                     else:
                         self.log_func(f"[Profiles] VLESS профиль: {profile_name}.")
                     if self._run_profile_attempt(attempt, abort_generation=generation, explicit=explicit):
+                        self.masque_handoff_active = False
+                        self.warp_status_hint = ""
                         self._sweep_imported_group_after_connect(effective, generation)
                         return "connected"
                 else:
@@ -3509,14 +3542,20 @@ try:
                             missing_logged.add(backend)
                             self.log_func("[RU] [Diag] AWG backend пропущен: wireproxy-awg.exe не найден.")
                         continue
+                    if str(profile.get("group") or "") == nova_profiles.GROUP_CLOUDFLARE:
+                        self.warp_status_hint = f"Подключение к Cloudflare AWG ({awg_idx}/{awg_total})…"
                     if awg_total > 1:
                         self.log_func(f"[RU] [Diag] AWG профиль {awg_idx}/{awg_total}: {profile_name}.")
                     else:
                         self.log_func(f"[RU] [Diag] AWG профиль: {profile_name}.")
                     if self._run_profile_attempt(attempt, abort_generation=generation, explicit=explicit):
+                        self.masque_handoff_active = False
+                        self.warp_status_hint = ""
                         self.log_func(f"[RU] [Diag] AWG профиль сработал: {profile_name}.")
                         self._sweep_imported_group_after_connect(effective, generation)
                         return "connected"
+                    if str(profile.get("group") or "") == nova_profiles.GROUP_CLOUDFLARE:
+                        self.warp_status_hint = ""
                 time.sleep(0.4)
 
             if _interrupted():
@@ -3874,12 +3913,299 @@ try:
                     if line:
                         self.log_func(f"[RU] [MASQUE] {line}")
 
-        def _spawn_masque_socks(self, profile_id, config_path, abort_generation=None, ready_timeout=None):
-            """One `nova-go masque socks` run up to readiness -> (ok, exit code or None)."""
+        def _acquire_warp_handoff_helper(self, config_path="", abort_generation=None, exclude_secondary=False, exclude_relay=False):
+            """Return (proxy_url, label, used_secondary, used_relay, cleanup_fn) for MASQUE foreign-exit QUIC handoff.
+
+            Tier 1:  reuse a live foreign secondary slot (checking in-memory SecondaryVpnController,
+                     vpn-egress.json, and port 1371), waiting up to 6 s if the secondary is starting.
+            Tier 2a: relay.nova-app.eu directly via loopback RelayHandoffBridge (restricted to MASQUE
+                     handoff IPs on port 443, capped at 256 KB / 20 s server-side).
+            Tier 2b: ephemeral direct MASQUE carrier -> relay.nova-app.eu via RelayHandoffBridge
+                     (handles ISPs where relay.nova-app.eu is unreachable directly).
+            Tier 3:  fallback reusing the same ephemeral direct MASQUE carrier -> Opera EU (ephemeral).
+            """
+            noop = lambda: None
+
+            def _get_ctl():
+                try:
+                    return get_secondary_vpn_controller(create=False)
+                except Exception:
+                    return None
+
+            def _ctl_starting(ctl_obj):
+                try:
+                    return bool(ctl_obj is not None and ctl_obj.running and not ctl_obj.is_off() and not ctl_obj.is_standby())
+                except Exception:
+                    return False
+
+            def _check_secondary():
+                ctl_obj = _get_ctl()
+                if _ctl_starting(ctl_obj):
+                    try:
+                        pu, lb = nova_warp_handoff.pick_live_controller_helper(
+                            ctl_obj.serving_kind(),
+                            ctl_obj.is_up(),
+                            ctl_obj.secondary_country(),
+                            ctl_obj.label(),
+                            port_open_fn=self.is_port_open,
+                        )
+                        if pu:
+                            return pu, lb
+                    except Exception:
+                        pass
+                try:
+                    egress = nova_vpn_slots.read_egress_state(get_base_dir())
+                except Exception:
+                    egress = None
+                pu, lb = nova_warp_handoff.pick_existing_foreign_helper(
+                    egress, port_open_fn=self.is_port_open
+                )
+                if pu:
+                    return pu, lb
+                try:
+                    if self.is_port_open(1371):
+                        return "http://127.0.0.1:1371", "Opera (1371)"
+                except Exception:
+                    pass
+                return "", ""
+
+            def _aborted():
+                return is_closing or (abort_generation is not None and self._selection_generation != abort_generation)
+
+            if not exclude_secondary:
+                proxy_url, label = _check_secondary()
+                if proxy_url:
+                    return proxy_url, label, True, False, noop
+                ctl_obj = _get_ctl()
+                if _ctl_starting(ctl_obj):
+                    self.warp_status_hint = "Зарубежный Cloudflare: ждём дополнительный VPN…"
+                    wait_deadline = time.monotonic() + 6.0
+                    while time.monotonic() < wait_deadline:
+                        if _aborted():
+                            return "", "", False, False, noop
+                        proxy_url, label = _check_secondary()
+                        if proxy_url:
+                            return proxy_url, label, True, False, noop
+                        time.sleep(0.25)
+
+            relay_user = ""
+            relay_pass = ""
+            relay_endpoints = ()
+            if not exclude_relay:
+                try:
+                    relay_user = OperaProxyManager.api_relay_user()
+                    relay_pass = OperaProxyManager._api_relay_password()
+                    relay_endpoints = OperaProxyManager.API_RELAY_ENDPOINTS
+                except Exception:
+                    relay_user = ""
+                    relay_pass = ""
+                    relay_endpoints = ()
+
+            if relay_user and relay_pass and relay_endpoints:
+                self.warp_status_hint = "Зарубежный Cloudflare: проверка Nova Relay…"
+                ep = nova_warp_handoff.pick_reachable_relay_endpoint(relay_endpoints, timeout=2.0)
+                if _aborted():
+                    return "", "", False, False, noop
+                if ep:
+                    bridge = nova_warp_handoff.RelayHandoffBridge(ep[0], ep[1], relay_user, relay_pass)
+                    try:
+                        bridge_port = bridge.start()
+                        return f"http://127.0.0.1:{bridge_port}", "Nova Relay (DE)", False, True, bridge.stop
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            bridge.stop()
+
+            if not config_path or not os.path.isfile(config_path) or not os.path.isfile(self.nova_go_path):
+                return "", "", False, False, noop
+
+            def _alloc_port():
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    return int(s.getsockname()[1])
+
+            try:
+                carrier_port = _alloc_port()
+            except Exception:
+                return "", "", False, False, noop
+
+            carrier_ready_path = os.path.join(self.temp_dir, f"masque-carrier-ready-{os.getpid()}-{carrier_port}.json")
+            with contextlib.suppress(OSError):
+                os.remove(carrier_ready_path)
+
+            carrier_proc = None
+            opera_proc = None
+            relay_bridge = None
+
+            def _kill_proc(p):
+                if p is None:
+                    return
+                with contextlib.suppress(Exception):
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=2.0)
+                with contextlib.suppress(Exception):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=1.0)
+
+            def _cleanup_all():
+                if relay_bridge is not None:
+                    with contextlib.suppress(Exception):
+                        relay_bridge.stop()
+                _kill_proc(opera_proc)
+                _kill_proc(carrier_proc)
+                with contextlib.suppress(OSError):
+                    os.remove(carrier_ready_path)
+
+            self.warp_status_hint = "Зарубежный Cloudflare: временный канал для помощника…"
+            carrier_cmd = [
+                self.nova_go_path, "masque", "socks",
+                "--config", config_path,
+                "--bind", f"127.0.0.1:{carrier_port}",
+                "--transport", "auto",
+                "--ready-file", carrier_ready_path,
+                "--parent-pid", str(os.getpid()),
+            ]
+            try:
+                carrier_proc = subprocess.Popen(
+                    carrier_cmd,
+                    cwd=get_base_dir(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except Exception:
+                _cleanup_all()
+                return "", "", False, False, noop
+
+            carrier_ok = False
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _aborted():
+                    _cleanup_all()
+                    return "", "", False, False, noop
+                if not exclude_secondary:
+                    pu, lb = _check_secondary()
+                    if pu:
+                        _cleanup_all()
+                        return pu, lb, True, False, noop
+                if carrier_proc.poll() is not None:
+                    break
+                if os.path.exists(carrier_ready_path) and self.is_port_open(carrier_port):
+                    carrier_ok = True
+                    break
+                time.sleep(0.2)
+
+            if not carrier_ok:
+                _cleanup_all()
+                return "", "", False, False, noop
+
+            if relay_user and relay_pass and relay_endpoints:
+                self.warp_status_hint = "Зарубежный Cloudflare: подключение к Nova Relay…"
+                ep = nova_warp_handoff.pick_reachable_relay_endpoint(
+                    relay_endpoints,
+                    timeout=4.0,
+                    socks5_upstream=("127.0.0.1", carrier_port),
+                )
+                if _aborted():
+                    _cleanup_all()
+                    return "", "", False, False, noop
+                if ep:
+                    relay_bridge = nova_warp_handoff.RelayHandoffBridge(
+                        ep[0],
+                        ep[1],
+                        relay_user,
+                        relay_pass,
+                        socks5_upstream=("127.0.0.1", carrier_port),
+                    )
+                    try:
+                        bridge_port = relay_bridge.start()
+                        return f"http://127.0.0.1:{bridge_port}", "Nova Relay (DE)", False, True, _cleanup_all
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            relay_bridge.stop()
+                        relay_bridge = None
+
+            opera_exe = os.path.join(get_bin_dir(), "opera-proxy.windows-amd64.exe")
+            if not os.path.isfile(opera_exe):
+                _cleanup_all()
+                return "", "", False, False, noop
+
+            try:
+                opera_port = _alloc_port()
+            except Exception:
+                _cleanup_all()
+                return "", "", False, False, noop
+
+            self.warp_status_hint = "Зарубежный Cloudflare: запуск временной Opera EU…"
+            opera_cmd = [
+                opera_exe,
+                "-country", "EU",
+                "-server-selection", "first",
+                "-bind-address", f"127.0.0.1:{opera_port}",
+                "-proxy", f"socks5://127.0.0.1:{carrier_port}",
+            ]
+            try:
+                opera_proc = subprocess.Popen(
+                    opera_cmd,
+                    cwd=get_base_dir(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except Exception:
+                _cleanup_all()
+                return "", "", False, False, noop
+
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _aborted():
+                    _cleanup_all()
+                    return "", "", False, False, noop
+                if opera_proc.poll() is not None:
+                    break
+                if self.is_port_open(opera_port):
+                    return f"http://127.0.0.1:{opera_port}", "Opera EU (temp)", False, False, _cleanup_all
+                time.sleep(0.15)
+
+            _cleanup_all()
+            return "", "", False, False, noop
+
+        def _spawn_masque_socks_once(self, profile_id, config_path, abort_generation=None, ready_timeout=None, exclude_secondary=False, exclude_relay=False):
+            """One `nova-go masque socks` run up to readiness -> (ok, exit code or None, handoff_ok, used_secondary, used_relay, handoff_label)."""
             ready_timeout = float(ready_timeout or self.MASQUE_READY_TIMEOUT_SEC)
             with contextlib.suppress(OSError):
                 os.remove(self.masque_ready_path)
             os.makedirs(self.temp_dir, exist_ok=True)
+            foreign_exit = get_warp_foreign_exit_enabled()
+            handoff_proxy = ""
+            handoff_label = ""
+            used_secondary = False
+            used_relay = False
+            handoff_cleanup = lambda: None
+            if foreign_exit:
+                if exclude_secondary and exclude_relay:
+                    self.warp_status_hint = "Зарубежный Cloudflare: запуск временной Opera EU…"
+                elif exclude_secondary:
+                    self.warp_status_hint = "Зарубежный Cloudflare: подключение к Nova Relay…"
+                else:
+                    self.warp_status_hint = "Зарубежный Cloudflare: ищем помощника…"
+                handoff_proxy, handoff_label, used_secondary, used_relay, handoff_cleanup = self._acquire_warp_handoff_helper(
+                    config_path=config_path,
+                    abort_generation=abort_generation,
+                    exclude_secondary=exclude_secondary,
+                    exclude_relay=exclude_relay,
+                )
+                if handoff_proxy:
+                    self.warp_status_hint = f"Зарубежный Cloudflare: handoff через {handoff_label}…"
+                    self.log_func(f"[RU] [MASQUE] Зарубежный выход: QUIC handoff через {handoff_label}…")
+                else:
+                    self.warp_status_hint = "Зарубежный Cloudflare: помощник не найден, прямой запуск…"
+                    self.log_func("[RU] [MASQUE] Зарубежный выход включён, но помощник не найден — обычный запуск.")
+            else:
+                self.warp_status_hint = "Подключение к Cloudflare MASQUE…"
             self.masque_log_handle = open(self.masque_log_path, "w", encoding="utf-8", errors="ignore")
             cmd = [
                 self.nova_go_path, "masque", "socks",
@@ -3889,66 +4215,107 @@ try:
                 "--ready-file", self.masque_ready_path,
                 "--parent-pid", str(os.getpid()),
             ]
+            cmd = nova_warp_handoff.build_masque_socks_args(
+                cmd, foreign_exit=foreign_exit, handoff_proxy=handoff_proxy
+            )
             try:
                 cmd_dump_path = os.path.join(get_base_dir(), "temp", "masque_last_command.txt")
                 with open(cmd_dump_path, "w", encoding="utf-8") as dump_f:
-                    dump_f.write(redact_user_paths_in_text(subprocess.list2cmdline(cmd)))
+                    dump_f.write(
+                        nova_warp_handoff.redact_proxy_credentials(
+                            redact_user_paths_in_text(subprocess.list2cmdline(cmd))
+                        )
+                    )
             except:
                 pass
             started_at = time.time()
-            self.masque_process = subprocess.Popen(
-                cmd,
-                cwd=get_base_dir(),
-                stdout=self.masque_log_handle,
-                stderr=self.masque_log_handle,
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+            try:
+                self.masque_process = subprocess.Popen(
+                    cmd,
+                    cwd=get_base_dir(),
+                    stdout=self.masque_log_handle,
+                    stderr=self.masque_log_handle,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                self.masque_active_profile_name = profile_id
+                self.masque_handoff_active = False
+                self.active_backend = "masque"
+                self.last_bootstrap_transport = "masque_proxy"
+                deadline = time.time() + ready_timeout
+                last_wait_note = 0.0
+                while time.time() < deadline:
+                    if is_closing:
+                        return False, None, False, used_secondary, used_relay, handoff_label
+                    if abort_generation is not None and self._selection_generation != abort_generation:
+                        return False, None, False, used_secondary, used_relay, handoff_label
+                    proc = self.masque_process
+                    if proc is None:
+                        return False, None, False, used_secondary, used_relay, handoff_label
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        return False, int(exit_code), False, used_secondary, used_relay, handoff_label
+                    # The helper opens SOCKS only after a data-plane probe got bytes back and writes
+                    # the ready file right before it; our payload probe confirms from this side.
+                    ready = self._read_masque_ready_file(started_at)
+                    probe_ok = ready is not None and self._test_awg_backend_ready(self.port, timeout=4)
+                    if not probe_ok and time.time() - last_wait_note >= 15.0:
+                        # A silent 150 s wait hid the 2026-09-13 case where the helper was ready at
+                        # 2 s and Nova never took it: say what this side actually sees.
+                        last_wait_note = time.time()
+                        ready_exists = os.path.exists(self.masque_ready_path)
+                        self.log_func(
+                            f"[RU] [MASQUE] Ждём готовности {profile_id}: файл готовности "
+                            f"{'есть' if ready_exists else 'нет'}{'' if ready is not None or not ready_exists else ' (старше запуска)'}, "
+                            f"порт {self.port} {'открыт' if self.is_port_open(self.port) else 'закрыт'}, "
+                            f"проба {'не прошла' if ready is not None else 'не запускалась'}."
+                        )
+                    if probe_ok:
+                        handoff_ok = bool(ready.get("handoff"))
+                        self.masque_handoff_active = handoff_ok
+                        self.warp_status_hint = ""
+                        self.is_connected = True
+                        self.mark_bootstrap(True)
+                        self._remember_successful_awg_profile(profile_id)
+                        transport = str(ready.get("transport") or "?")
+                        endpoint = str(ready.get("endpoint") or "?")
+                        sni = str(ready.get("sni") or "?")
+                        handoff_note = ", зарубежный handoff" if handoff_ok else ""
+                        self.log_func(f"[RU] [Diag] MASQUE профиль сработал: {profile_id} ({transport} {endpoint}, SNI {sni}{handoff_note}).")
+                        return True, None, handoff_ok, used_secondary, used_relay, handoff_label
+                    time.sleep(0.05 if ready is None else 0.2)
+                self.log_func(
+                    f"[RU] [MASQUE] Профиль {profile_id} не поднялся: нет готовности за {int(ready_timeout)} с."
+                )
+                return False, None, False, used_secondary, used_relay, handoff_label
+            finally:
+                handoff_cleanup()
+
+        def _spawn_masque_socks(self, profile_id, config_path, abort_generation=None, ready_timeout=None):
+            """One `nova-go masque socks` run, retrying via Nova Relay or temp Opera EU if a helper missed handoff."""
+            ok, exit_code, handoff_ok, used_secondary, used_relay, handoff_label = self._spawn_masque_socks_once(
+                profile_id, config_path, abort_generation, ready_timeout,
+                exclude_secondary=False, exclude_relay=False,
             )
-            self.masque_active_profile_name = profile_id
-            self.active_backend = "masque"
-            self.last_bootstrap_transport = "masque_proxy"
-            deadline = time.time() + ready_timeout
-            last_wait_note = 0.0
-            while time.time() < deadline:
-                if is_closing:
-                    return False, None
-                if abort_generation is not None and self._selection_generation != abort_generation:
-                    return False, None
-                proc = self.masque_process
-                if proc is None:
-                    return False, None
-                exit_code = proc.poll()
-                if exit_code is not None:
-                    return False, int(exit_code)
-                # The helper opens SOCKS only after a data-plane probe got bytes back and writes
-                # the ready file right before it; our payload probe confirms from this side.
-                ready = self._read_masque_ready_file(started_at)
-                probe_ok = ready is not None and self._test_awg_backend_ready(self.port, timeout=4)
-                if not probe_ok and time.time() - last_wait_note >= 15.0:
-                    # A silent 150 s wait hid the 2026-09-13 case where the helper was ready at
-                    # 2 s and Nova never took it: say what this side actually sees.
-                    last_wait_note = time.time()
-                    ready_exists = os.path.exists(self.masque_ready_path)
-                    self.log_func(
-                        f"[RU] [MASQUE] Ждём готовности {profile_id}: файл готовности "
-                        f"{'есть' if ready_exists else 'нет'}{'' if ready is not None or not ready_exists else ' (старше запуска)'}, "
-                        f"порт {self.port} {'открыт' if self.is_port_open(self.port) else 'закрыт'}, "
-                        f"проба {'не прошла' if ready is not None else 'не запускалась'}."
-                    )
-                if probe_ok:
-                    self.is_connected = True
-                    self.mark_bootstrap(True)
-                    self._remember_successful_awg_profile(profile_id)
-                    transport = str(ready.get("transport") or "?")
-                    endpoint = str(ready.get("endpoint") or "?")
-                    sni = str(ready.get("sni") or "?")
-                    self.log_func(f"[RU] [Diag] MASQUE профиль сработал: {profile_id} ({transport} {endpoint}, SNI {sni}).")
-                    return True, None
-                time.sleep(0.05 if ready is None else 0.2)
-            self.log_func(
-                f"[RU] [MASQUE] Профиль {profile_id} не поднялся: нет готовности за {int(ready_timeout)} с."
+            still_wanted = not is_closing and (
+                abort_generation is None or self._selection_generation == abort_generation
             )
-            return False, None
+            if still_wanted and get_warp_foreign_exit_enabled() and not handoff_ok and (used_secondary or used_relay):
+                retry_exclude_relay = used_relay
+                fallback_name = "временную Opera EU" if retry_exclude_relay else "Nova Relay / Opera EU"
+                self.log_func(
+                    f"[RU] [MASQUE] Handoff через {handoff_label} не удался — пробуем {fallback_name}…"
+                )
+                self._stop_awg_proxy_process(reset_backend=False)
+                if self.is_port_open(self.port):
+                    self._wait_local_port_closed(self.port, timeout=2.0)
+                ok2, exit_code2, handoff_ok2, _us2, _ur2, _lbl2 = self._spawn_masque_socks_once(
+                    profile_id, config_path, abort_generation, ready_timeout,
+                    exclude_secondary=True, exclude_relay=retry_exclude_relay,
+                )
+                if ok2 or not ok:
+                    return ok2, exit_code2
+            return ok, exit_code
 
         def _masque_enroll(self, profile_id, config_path):
             """Code 11 (access denied): one enroll, never a delete. A key younger than 5 min is only activated."""
@@ -15966,6 +16333,8 @@ function FindProxyForURLEx(url, host) {{
             # не трогает уже поднятый транспорт: оно решает только за старт,
             # дальше всё в руках кнопки ПОДКЛЮЧИТЬ.
             "vpn_autoconnect": True,
+            # Зарубежный IP выхода для WARP/MASQUE через QUIC handoff (без VPS).
+            "warp_foreign_exit": False,
             # Что делает индикатор DNS-AI: "auto" - следовать системе (стоит DNS-AI - работаем через него,
             # нет - системный DNS), "dns_ai" / "system" - явный выбор пользователя, он сильнее auto.
             "dns_ai_choice": "system",
@@ -16114,6 +16483,9 @@ function FindProxyForURLEx(url, host) {{
                 )
                 normalized["system"]["vpn_autoconnect"] = bool(
                     system_payload.get("vpn_autoconnect", normalized["system"].get("vpn_autoconnect", True))
+                )
+                normalized["system"]["warp_foreign_exit"] = bool(
+                    system_payload.get("warp_foreign_exit", normalized["system"].get("warp_foreign_exit", False))
                 )
                 normalized["system"]["dns_ai_choice"] = nova_dns_ai.normalize_choice(
                     system_payload.get("dns_ai_choice")
@@ -16354,6 +16726,12 @@ function FindProxyForURLEx(url, host) {{
         payload = settings if isinstance(settings, dict) else load_routing_settings()
         system_payload = payload.get("system") or {}
         return bool(system_payload.get("vpn_autoconnect", True))
+
+    def get_warp_foreign_exit_enabled(settings=None):
+        """Получать ли зарубежный IP выхода для WARP/MASQUE через QUIC handoff."""
+        payload = settings if isinstance(settings, dict) else load_routing_settings()
+        system_payload = payload.get("system") or {}
+        return bool(system_payload.get("warp_foreign_exit", False))
 
     def get_routing_app_mode(app_key, settings=None):
         key = ROUTING_GROUP_ALIASES.get(str(app_key or "").strip().lower(), "browser")
@@ -34268,6 +34646,32 @@ function FindProxyForURLEx(url, host) {{
                 else:
                     logger("[Routing] Автоподключение выключено: при запуске VPN поднимется, а маршрутизация - по кнопке ПОДКЛЮЧИТЬ.")
 
+            warp_foreign_exit_changed = bool(prev_sys.get("warp_foreign_exit", False)) != bool(new_sys.get("warp_foreign_exit", False))
+            if warp_foreign_exit_changed:
+                if bool(new_sys.get("warp_foreign_exit", False)):
+                    logger("[VPN] Зарубежный Cloudflare: включён (MASQUE QUIC handoff).")
+                else:
+                    logger("[VPN] Зарубежный Cloudflare: выключен.")
+                if _core_services_running():
+                    wm = globals().get("warp_manager")
+                    if wm is not None:
+                        active_backend = str(getattr(wm, "active_backend", "") or "").lower()
+                        active_group = nova_profiles.split_profile_id(str(getattr(wm, "active_profile_id", "") or ""))[0]
+                        selected_kind = ""
+                        with contextlib.suppress(Exception):
+                            selected_kind = nova_vpn_slots.primary_choice_from_selection(
+                                nova_profiles.load_selection(get_base_dir())
+                            ).get("kind", "")
+                        if (
+                            active_backend == "masque"
+                            or (active_backend == "awg" and active_group == nova_profiles.GROUP_CLOUDFLARE)
+                            or selected_kind in (nova_vpn_slots.PRIMARY_CF_AWG, nova_vpn_slots.PRIMARY_CF_MASQUE)
+                        ):
+                            try:
+                                wm.apply_selection_now("изменена настройка зарубежного Cloudflare")
+                            except Exception as e:
+                                logger(f"[VPN] Ошибка переподключения для зарубежного Cloudflare: {e}")
+
             logger(
                 "[Routing] Настройки сохранены: "
                 + ", ".join(
@@ -34498,6 +34902,8 @@ function FindProxyForURLEx(url, host) {{
             game_overlay_pills = {}
             vpn_autoconnect_state = {"enabled": get_vpn_autoconnect_enabled(saved)}
             vpn_autoconnect_pills = {}
+            warp_foreign_exit_state = {"enabled": get_warp_foreign_exit_enabled(saved)}
+            warp_foreign_exit_pills = {}
 
             def _refresh_group_pills(group_key):
                 selected_mode = current_modes.get(group_key, DEFAULT_ROUTING_SETTINGS["routes"].get(group_key, "auto"))
@@ -34624,7 +35030,7 @@ function FindProxyForURLEx(url, host) {{
             tk.Label(
                 autostart_row,
                 text="Автозапуск",
-                width=15,
+                width=22,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
@@ -34658,7 +35064,7 @@ function FindProxyForURLEx(url, host) {{
             tk.Label(
                 vpn_autoconnect_row,
                 text="Автоподключение",
-                width=15,
+                width=22,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
@@ -34678,6 +35084,40 @@ function FindProxyForURLEx(url, host) {{
                 vpn_autoconnect_pills[mode_key] = btn
             _refresh_vpn_autoconnect_pills()
 
+            def _refresh_warp_foreign_exit_pills():
+                enabled = bool(warp_foreign_exit_state.get("enabled", False))
+                for mode_key, btn in warp_foreign_exit_pills.items():
+                    btn.set_selected((mode_key == "on" and enabled) or (mode_key == "off" and not enabled))
+
+            def _set_warp_foreign_exit_enabled(enabled):
+                warp_foreign_exit_state["enabled"] = bool(enabled)
+                _refresh_warp_foreign_exit_pills()
+
+            warp_foreign_exit_row = tk.Frame(outer, bg=SETTINGS_THEME["bg"])
+            warp_foreign_exit_row.pack(fill="x", pady=(3, 3))
+            tk.Label(
+                warp_foreign_exit_row,
+                text="Зарубежный Cloudflare",
+                width=22,
+                anchor="w",
+                bg=SETTINGS_THEME["bg"],
+                fg=SETTINGS_THEME["text"],
+                font=(SETTINGS_THEME["font_family"], 9),
+            ).pack(side="left", padx=(0, round(12 * UI_SCALE)))
+            warp_foreign_exit_pill_frame = tk.Frame(warp_foreign_exit_row, bg=SETTINGS_THEME["bg"])
+            warp_foreign_exit_pill_frame.pack(side="right", fill="x", expand=True)
+            for index, mode_key in enumerate(("on", "off")):
+                btn = PopupPillButton(
+                    warp_foreign_exit_pill_frame,
+                    "Вкл" if mode_key == "on" else "Выкл",
+                    command=lambda enabled=(mode_key == "on"): _set_warp_foreign_exit_enabled(enabled),
+                    width=74,
+                    height=26,
+                )
+                btn.pack(side="left", padx=(0 if index == 0 else 4, 0))
+                warp_foreign_exit_pills[mode_key] = btn
+            _refresh_warp_foreign_exit_pills()
+
             def _refresh_game_overlay_pills():
                 enabled = bool(game_overlay_state.get("enabled", False))
                 for mode_key, btn in game_overlay_pills.items():
@@ -34692,7 +35132,7 @@ function FindProxyForURLEx(url, host) {{
             tk.Label(
                 game_overlay_row,
                 text="Game Bar",
-                width=15,
+                width=22,
                 anchor="w",
                 bg=SETTINGS_THEME["bg"],
                 fg=SETTINGS_THEME["text"],
@@ -34721,6 +35161,7 @@ function FindProxyForURLEx(url, host) {{
                 system_settings["suppress_game_overlay"] = bool(game_overlay_state.get("enabled", False))
                 system_settings["ai_unlock"] = True
                 system_settings["vpn_autoconnect"] = bool(vpn_autoconnect_state.get("enabled", True))
+                system_settings["warp_foreign_exit"] = bool(warp_foreign_exit_state.get("enabled", False))
                 secondary_mode, secondary_region, secondary_group = nova_vpn_slots.secondary_pill_target(
                     secondary_state.get("value"), get_secondary_vpn_choice(latest_settings))
                 secondary_profile_block = nova_vpn_slots.normalize_secondary_profile_block(
@@ -34843,6 +35284,8 @@ function FindProxyForURLEx(url, host) {{
                 _refresh_game_overlay_pills()
                 vpn_autoconnect_state["enabled"] = bool(system_settings.get("vpn_autoconnect", True))
                 _refresh_vpn_autoconnect_pills()
+                warp_foreign_exit_state["enabled"] = bool(system_settings.get("warp_foreign_exit", False))
+                _refresh_warp_foreign_exit_pills()
 
             win._refresh_state = _refresh_popup_state
             _refresh_popup_state(saved, initial_primary)
@@ -36459,6 +36902,23 @@ function FindProxyForURLEx(url, host) {{
                             )
                             meta_cache["ts"] = now_mono
 
+                    primary_country = ""
+                    primary_hint = ""
+                    primary_handoff = False
+                    primary_backend = ""
+                    warp_foreign_opt = False
+                    try:
+                        _wm_hint = globals().get("warp_manager")
+                        _rt_country = globals().get("vpn_slots_runtime")
+                        primary_country = str(_rt_country.primary_country() or "") if _rt_country is not None else ""
+                        if _wm_hint is not None:
+                            primary_hint = str(getattr(_wm_hint, "warp_status_hint", "") or "")
+                            primary_handoff = bool(getattr(_wm_hint, "masque_handoff_active", False))
+                            primary_backend = str(getattr(_wm_hint, "active_backend", "") or "")
+                        warp_foreign_opt = bool(get_warp_foreign_exit_enabled())
+                    except Exception:
+                        pass
+
                     selector_snapshot = {
                         "primary_choice": dict(primary_choice),
                         "secondary_choice": dict(sec_choice),
@@ -36467,6 +36927,11 @@ function FindProxyForURLEx(url, host) {{
                         "custom_count": meta_cache["custom_count"],
                         "primary_up": warp_ok,
                         "primary_label": vpn_label,
+                        "primary_country": primary_country,
+                        "primary_status_hint": primary_hint,
+                        "primary_handoff": primary_handoff,
+                        "primary_backend": primary_backend,
+                        "warp_foreign_exit": warp_foreign_opt,
                         "secondary_up": opera_ok,
                         "secondary_state": sec_state,
                         "secondary_label": opera_label,
@@ -36504,10 +36969,14 @@ function FindProxyForURLEx(url, host) {{
 
                     _refresh_dns_ai_state()
 
+                    _wm_wait = globals().get("warp_manager")
+                    _hint_before = str(getattr(_wm_wait, "warp_status_hint", "") or "") if _wm_wait is not None else ""
                     for _ in range(6):
                         if is_closing:
                             return
                         time.sleep(0.25)
+                        if _wm_wait is not None and str(getattr(_wm_wait, "warp_status_hint", "") or "") != _hint_before:
+                            break
 
             threading.Thread(target=_worker, daemon=True).start()
 

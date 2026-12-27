@@ -38,6 +38,36 @@ def _hex_to_rgb(color):
     return (140, 214, 140)
 
 
+def format_cf_selector_hint(kind, state):
+    """Build the status/hint line under the WARP/MASQUE chip on the Primary tab."""
+    st = state if isinstance(state, dict) else {}
+    hint = str(st.get("primary_status_hint") or "").strip()
+    if hint:
+        return hint
+    foreign_opt = bool(st.get("warp_foreign_exit", False))
+    up = bool(st.get("primary_up", False))
+    handoff = bool(st.get("primary_handoff", False))
+    country = str(st.get("primary_country") or "").strip().upper()
+    if up:
+        if handoff:
+            loc = f"выход {country}" if country else "проверяем страну…"
+            return f"Зарубежный Cloudflare (MASQUE · handoff) · {loc}"
+        if foreign_opt and country and nova_vpn_slots.is_foreign_country(country):
+            return f"Зарубежный Cloudflare · выход {country}"
+        if foreign_opt:
+            loc = f"выход {country}" if country else "выход RU"
+            fallback_base = "Cloudflare MASQUE" if kind == nova_vpn_slots.PRIMARY_CF_MASQUE else "Cloudflare WARP"
+            return f"{fallback_base} · {loc} (handoff не прошёл)"
+        base = "Cloudflare MASQUE (HTTP/3)" if kind == nova_vpn_slots.PRIMARY_CF_MASQUE else "Cloudflare AWG (AmneziaWG)"
+        suffix = f"выход {country} · порт 1370" if country else "порт 1370"
+        return f"{base} · {suffix}"
+    if foreign_opt:
+        return "Зарубежный Cloudflare (MASQUE handoff) · порт 1370"
+    if kind == nova_vpn_slots.PRIMARY_CF_MASQUE:
+        return "Cloudflare MASQUE (HTTP/3) · порт 1370"
+    return "Cloudflare AWG (AmneziaWG) · порт 1370"
+
+
 class CanvasVpnSelector:
     """Tabbed Primary | Secondary VPN selector with 2x4 chip grid and contextual sub-row."""
 
@@ -499,9 +529,11 @@ class CanvasVpnSelector:
             return ("hint", "Авто: Proton → Nova → Opera → Tor (включается при необходимости)")
         if kind == nova_vpn_slots.PRIMARY_AUTO:
             return ("hint", "Авто: Proton → Nova → WARP → MASQUE → Opera → Tor")
-        if kind == nova_vpn_slots.PRIMARY_CF_AWG:
-            return ("hint", "Cloudflare AWG (AmneziaWG) · порт 1370")
-        if kind == nova_vpn_slots.PRIMARY_CF_MASQUE:
+        if kind in (nova_vpn_slots.PRIMARY_CF_AWG, nova_vpn_slots.PRIMARY_CF_MASQUE):
+            if self.active_tab == "primary":
+                return ("hint", format_cf_selector_hint(kind, self._state))
+            if kind == nova_vpn_slots.PRIMARY_CF_AWG:
+                return ("hint", "Cloudflare AWG (AmneziaWG) · порт 1370")
             return ("hint", "Cloudflare MASQUE (HTTP/3) · порт 1370")
         return ("hint", "")
 
