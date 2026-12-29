@@ -137,6 +137,32 @@ _TELEGRAM_IPV6_NETWORKS = [
     ipaddress.ip_network("2001:0b28:f23f:f000::/52"),
 ]
 
+# Пути из которых программы будут идти напрямую
+def load_bypass_folders(filename="bypass_folders.txt"):
+    if not os.path.exists(filename):
+        return []
+    
+    folders = []
+    with open(filename, "r", encoding="utf-8") as f:
+        for line in f:
+            cleaned = line.strip().lower() # Убираем пробелы и перенос строки, приводим к нижнему регистру
+            if cleaned:
+                # Если пользователь скопировал путь целиком (например, "C:\Program Files\Steam")
+                # избавляемся от буквы диска, чтобы поиск "папка в пути" работал корректно
+                if ":" in cleaned:
+                    cleaned = cleaned.split(":", 1)[1]
+                
+                # Гарантируем, что путь начинается и заканчивается обратным слешем
+                # Это защитит от ложных срабатываний (например, чтобы папка "\steam\" не сработала на "\steam_games\")
+                if not cleaned.startswith("\\"):
+                    cleaned = "\\" + cleaned
+                if not cleaned.endswith("\\"):
+                    cleaned = cleaned + "\\"
+                    
+                folders.append(cleaned)
+    return folders
+
+BYPASS_DIRECT_FOLDERS = load_bypass_folders()
 # Голосовые узлы Discord (*.discord.media) — единственные имена Discord с AAAA; адрес это IPv6-зеркало
 # диапазона Cloudflare 162.159.0.0/16 (0xa29f = 162.159), отведённого Discord. Живой замер 2026-11-13:
 # по IPv6 управляющий WebSocket голоса (:8443) сбрасывается RST через ~50 с, по IPv4 держится 260 с и
@@ -1020,6 +1046,11 @@ class RedirectService:
             return None
         pid = int(data.ProcessId)
         process_path, app = self.resolver.resolve(pid)
+        # Проверяем есть ли папка в списке исключений, чтобы игнорировать процессы из неё
+        if process_path:
+            normalized_path = process_path.lower()
+            if any(folder in normalized_path for folder in BYPASS_DIRECT_FOLDERS):
+                return None
         if app == "DNS-AI" and not dns_ai_route_state():
             return None
         if app not in APP_FAMILY:
