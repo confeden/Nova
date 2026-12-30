@@ -95,6 +95,7 @@ type APIOptions struct {
 type testHooks struct {
 	directAddr    func(ip netip.Addr) string // dial target for a pinned address
 	pinnedIPs     []netip.Addr               // replaces the pinned list and skips DNS
+	hosts         []string                   // overrides [APIHost, APIFallbackHost]
 	roots         *x509.CertPool             // trust anchors for the API certificate
 	proxyRoots    *x509.CertPool             // trust anchors for an https proxy
 	profiles      []registrationProfile
@@ -268,8 +269,12 @@ func (r *apiRun) logPlan(ctx context.Context, mode Mode, proxy *proxyEndpoint) {
 		}
 	}
 	remembered := "none"
-	if ip, profile, ok := r.state.Winner(); ok {
-		remembered = ip + "/" + profile
+	if host, ip, profile, ok := r.state.WinnerHost(); ok {
+		if host != "" {
+			remembered = host + "/" + ip + "/" + profile
+		} else {
+			remembered = ip + "/" + profile
+		}
 	}
 	r.logf.printf("api %s: plan mode=%s proxy=%s budget=%s remembered-direct=%s", r.req.Label, mode, via, budget, remembered)
 }
@@ -385,13 +390,42 @@ func tierEndingStatus(code int) bool {
 }
 
 func (r *apiRun) plain(ctx context.Context) {
-	r.logf.printf("api %s: plain request", r.req.Label)
-	resp, err := doPlain(ctx, r.req, r.hooks)
-	if err != nil {
-		r.fail("plain", err)
+	hosts := r.apiHosts()
+	if len(hosts) == 0 {
+		hosts = []string{APIHost, APIFallbackHost}
+	}
+	for _, host := range hosts {
+		if ctx.Err() != nil {
+			return
+		}
+		r.logf.printf("api %s: plain request (%s)", r.req.Label, host)
+		resp, err := doPlain(ctx, host, r.req, r.hooks)
+		if err != nil {
+			where := "plain"
+			if host != APIHost {
+				where = "plain/" + host
+			}
+			r.fail(where, err)
+			continue
+		}
+		r.answer(resp)
 		return
 	}
-	r.answer(resp)
+}
+
+func (r *apiRun) apiHosts() []string {
+	if len(r.hooks.hosts) > 0 {
+		return r.hooks.hosts
+	}
+	if len(r.hooks.pinnedIPs) > 0 {
+		// Unit tests that inject pinnedIPs without hosts expect a single mock-host walk.
+		return []string{APIHost}
+	}
+	hosts := []string{APIHost, APIFallbackHost}
+	if winHost, _, _, ok := r.state.WinnerHost(); ok && winHost == APIFallbackHost {
+		return []string{APIFallbackHost, APIHost}
+	}
+	return hosts
 }
 
 // errSuperseded marks an attempt that was abandoned after its handshake because another attempt of
@@ -401,24 +435,29 @@ var errSuperseded = errors.New("superseded by another attempt")
 // apiGate admits one request at a time and reports the answer back while it still holds the gate.
 type apiGate func(context.Context) (done func(*APIResponse, error), err error)
 
-// direct walks the profile table against the pinned addresses, a few attempts at a time. The address
-// rotates per attempt, so the first attempts cover different fingerprints on both addresses; a second
-// round swaps them. An address whose TCP dial failed deadIPAfter times in a row is skipped for the
-// rest of the run. The route that answered last time (apistate) goes first.
-//
-// Attempts overlap in their handshakes only: before a request is written each attempt takes a gate
-// that admits one at a time and refuses once the call is answered, so a registration cannot be sent
-// twice (it creates a device).
+// direct walks the host order (api.devices.cloudflare.com then api.cloudflareclient.com, or the
+// remembered winner host first), running parallel hedged attempts per host. Any HTTP answer stops
+// the entire direct tier so a 4xx/429 is never re-sent to the fallback host.
 func (r *apiRun) direct(ctx context.Context) {
+	r.beginTier()
+	for _, host := range r.apiHosts() {
+		if r.over() || ctx.Err() != nil {
+			return
+		}
+		r.directForHost(ctx, host)
+	}
+}
+
+func (r *apiRun) directForHost(ctx context.Context, host string) {
 	ips := r.hooks.pinnedIPs
 	if len(ips) == 0 {
-		ips = resolveRegistrationIPs(ctx, r.logf)
+		ips = resolveRegistrationIPsForHost(ctx, host, pinnedIPsForHost(host), r.logf)
 	}
 	profiles := r.hooks.profiles
 	if len(profiles) == 0 {
 		profiles = defaultProfiles()
 	}
-	ips, profiles = r.rememberedFirst(ips, profiles)
+	ips, profiles = r.rememberedFirstForHost(host, ips, profiles)
 
 	width := directWidth
 	if r.hooks.directWidth > 0 {
@@ -428,9 +467,8 @@ func (r *apiRun) direct(ctx context.Context) {
 	if r.hooks.hedgeStep > 0 {
 		step = r.hooks.hedgeStep
 	}
-	r.logf.printf("api %s: direct tier %d address(es) x %d profiles, %d at a time", r.req.Label, len(ips), len(profiles), width)
+	r.logf.printf("api %s: direct tier %s %d address(es) x %d profiles, %d at a time", r.req.Label, host, len(ips), len(profiles), width)
 
-	r.beginTier()
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -452,7 +490,7 @@ func (r *apiRun) direct(ctx context.Context) {
 		if canLaunch && inflight < width && next < total && !exhausted {
 			if !hasTimeFor(runCtx) {
 				if runCtx.Err() == nil {
-					r.logf.printf("api %s: direct tier out of time", r.req.Label)
+					r.logf.printf("api %s: direct tier %s out of time", r.req.Label, host)
 				}
 				exhausted = true
 				continue
@@ -462,7 +500,7 @@ func (r *apiRun) direct(ctx context.Context) {
 			ip, ok := pickIP(ips, k+round, dialFailures)
 			r.mu.Unlock()
 			if !ok {
-				r.logf.printf("api %s: no pinned address accepts TCP, leaving the direct tier", r.req.Label)
+				r.logf.printf("api %s: no pinned address for %s accepts TCP, leaving this host", r.req.Label, host)
 				exhausted = true
 				continue
 			}
@@ -480,7 +518,7 @@ func (r *apiRun) direct(ctx context.Context) {
 			go func(ip netip.Addr, profile registrationProfile) {
 				defer wg.Done()
 				defer func() { finished <- struct{}{} }()
-				err := r.directAttempt(runCtx, ip, profile, sem)
+				err := r.directAttempt(runCtx, host, ip, profile, sem)
 				r.mu.Lock()
 				if errors.Is(err, errTCPDial) {
 					dialFailures[ip]++
@@ -515,8 +553,11 @@ func (r *apiRun) direct(ctx context.Context) {
 
 // directAttempt is one direct attempt: dial, fragmented uTLS handshake, then (through the gate) the
 // request. It books its own outcome and returns the transport error, if any.
-func (r *apiRun) directAttempt(ctx context.Context, ip netip.Addr, profile registrationProfile, sem chan struct{}) error {
+func (r *apiRun) directAttempt(ctx context.Context, host string, ip netip.Addr, profile registrationProfile, sem chan struct{}) error {
 	where := "direct/" + ip.String() + "/" + profile.label
+	if host != APIHost {
+		where = "direct/" + host + "/" + ip.String() + "/" + profile.label
+	}
 	booked := false
 	var gate apiGate = func(gctx context.Context) (func(*APIResponse, error), error) {
 		select {
@@ -535,11 +576,11 @@ func (r *apiRun) directAttempt(ctx context.Context, ip netip.Addr, profile regis
 			}
 			resp.Via = where
 			booked = true
-			r.state.NoteWinner(ip.String(), profile.label) // any HTTP answer proves the path passes the filter
+			r.state.NoteWinnerHost(host, ip.String(), profile.label) // any HTTP answer proves the path passes the filter
 			r.answer(resp)
 		}, nil
 	}
-	_, err := r.viaIP(ctx, ip, profile, gate)
+	_, err := r.viaIP(ctx, host, ip, profile, gate)
 	if err == nil || booked || errors.Is(err, errSuperseded) {
 		return err
 	}
@@ -552,8 +593,15 @@ func (r *apiRun) directAttempt(ctx context.Context, ip netip.Addr, profile regis
 
 // rememberedFirst moves the direct pair that answered last time to the front of the walk.
 func (r *apiRun) rememberedFirst(ips []netip.Addr, profiles []registrationProfile) ([]netip.Addr, []registrationProfile) {
-	ipText, label, ok := r.state.Winner()
+	return r.rememberedFirstForHost("", ips, profiles)
+}
+
+func (r *apiRun) rememberedFirstForHost(host string, ips []netip.Addr, profiles []registrationProfile) ([]netip.Addr, []registrationProfile) {
+	winHost, ipText, label, ok := r.state.WinnerHost()
 	if !ok {
+		return ips, profiles
+	}
+	if host != "" && winHost != "" && winHost != host {
 		return ips, profiles
 	}
 	addr, err := netip.ParseAddr(ipText)
@@ -596,7 +644,7 @@ func hasTimeFor(ctx context.Context) bool {
 
 var errTCPDial = errors.New("tcp dial failed")
 
-func (r *apiRun) viaIP(parent context.Context, ip netip.Addr, profile registrationProfile, gate apiGate) (*APIResponse, error) {
+func (r *apiRun) viaIP(parent context.Context, host string, ip netip.Addr, profile registrationProfile, gate apiGate) (*APIResponse, error) {
 	ctx, cancel := context.WithTimeout(parent, profile.handshakeTimeout+6*time.Second)
 	defer cancel()
 
@@ -616,15 +664,15 @@ func (r *apiRun) viaIP(parent context.Context, ip netip.Addr, profile registrati
 		_ = tcp.SetNoDelay(true)
 	}
 	// The local address tells "went out the physical interface" from "went through a tunnel".
-	r.logf.printf("api %s: socket %s -> %s (%s)", r.req.Label, raw.LocalAddr(), raw.RemoteAddr(), profile.label)
+	r.logf.printf("api %s: socket %s -> %s (%s %s)", r.req.Label, raw.LocalAddr(), raw.RemoteAddr(), host, profile.label)
 
-	return tlsExchangeGated(ctx, newFragmentedConn(raw, profile), profile.helloID, profile.handshakeTimeout, r.req, r.hooks.roots, gate)
+	return tlsExchangeGated(ctx, newFragmentedConn(raw, profile), host, profile.helloID, profile.handshakeTimeout, r.req, r.hooks.roots, gate)
 }
 
-// viaProxy: CONNECT to APIHost:443 through the proxy, then uTLS inside. A proxy that cannot be
-// reached or refuses CONNECT ends the tier; a TLS or HTTP failure moves to the next profile. A remote
-// proxy that would not accept a connection a few minutes ago is not asked again until its
-// quarantine ends (apistate); loopback proxies are always asked, they refuse instantly.
+// viaProxy: CONNECT to host:443 through the proxy, then uTLS inside. Tries APIHost first, then
+// APIFallbackHost if a proxy refuses CONNECT (e.g. 403 for a host missing from an older relay
+// allowlist) or fails the TLS hop. A proxy that cannot be reached (errProxyDial) or refuses auth
+// (407) ends the tier immediately.
 func (r *apiRun) viaProxy(ctx context.Context, proxy *proxyEndpoint) {
 	profiles := r.hooks.proxyProfiles
 	if len(profiles) == 0 {
@@ -637,49 +685,64 @@ func (r *apiRun) viaProxy(ctx context.Context, proxy *proxyEndpoint) {
 	}
 	r.beginTier()
 	r.logf.printf("api %s: trying proxy %s", r.req.Label, proxy)
-	for _, profile := range profiles {
-		if !hasTimeFor(ctx) {
-			return
-		}
-		where := "proxy/" + profile.label
-		resp, err := r.viaProxyOnce(ctx, proxy, profile)
-		if err != nil {
-			r.fail(where, err)
-			var proxyErr *ProxyError
-			if errors.Is(err, errProxyDial) {
-				r.state.NoteProxyDead(key)
+	hosts := r.hooks.hosts
+	if len(hosts) == 0 {
+		hosts = []string{APIHost, APIFallbackHost}
+	}
+	for _, host := range hosts {
+		for _, profile := range profiles {
+			if !hasTimeFor(ctx) {
 				return
 			}
-			if errors.As(err, &proxyErr) {
+			where := "proxy/" + profile.label
+			if host != APIHost {
+				where = "proxy/" + profile.label + "/" + host
+			}
+			resp, err := r.viaProxyOnce(ctx, proxy, host, profile)
+			if err != nil {
+				r.fail(where, err)
+				var proxyErr *ProxyError
+				if errors.Is(err, errProxyDial) {
+					r.state.NoteProxyDead(key)
+					return
+				}
+				if errors.As(err, &proxyErr) {
+					if proxyErr.StatusCode != http.StatusForbidden {
+						return
+					}
+					break // try fallback host for e.g. 403 allowlist refusal
+				}
+				continue
+			}
+			r.state.NoteProxyAlive(key)
+			resp.Via = where
+			if r.answer(resp) {
 				return
 			}
-			continue
-		}
-		r.state.NoteProxyAlive(key)
-		resp.Via = where
-		if r.answer(resp) {
-			return
 		}
 	}
 }
 
-func (r *apiRun) viaProxyOnce(parent context.Context, proxy *proxyEndpoint, profile proxyProfile) (*APIResponse, error) {
+func (r *apiRun) viaProxyOnce(parent context.Context, proxy *proxyEndpoint, host string, profile proxyProfile) (*APIResponse, error) {
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
-	conn, err := dialViaProxy(ctx, proxy, net.JoinHostPort(APIHost, "443"), r.hooks.proxyRoots)
+	conn, err := dialViaProxy(ctx, proxy, net.JoinHostPort(host, "443"), r.hooks.proxyRoots)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	return tlsExchange(ctx, conn, profile.helloID, 10*time.Second, r.req, r.hooks.roots)
+	return tlsExchange(ctx, conn, host, profile.helloID, 10*time.Second, r.req, r.hooks.roots)
 }
 
 // resolveRegistrationIPs asks the bootstrap resolvers (concurrently, within dnsBudget) and keeps
-// only answers that are pinned addresses, then adds the pinned list. The result is therefore always
-// the pinned set in a stable order; the lookups are kept for parity with Android and for the log.
+// only answers that are pinned addresses, then adds the pinned list.
 func resolveRegistrationIPs(ctx context.Context, logf Logf) []netip.Addr {
+	return resolveRegistrationIPsForHost(ctx, APIHost, registrationPinnedIPs, logf)
+}
+
+func resolveRegistrationIPsForHost(ctx context.Context, host string, pinned []netip.Addr, logf Logf) []netip.Addr {
 	lookupCtx, cancel := context.WithTimeout(ctx, dnsBudget)
 	defer cancel()
 
@@ -697,7 +760,7 @@ func resolveRegistrationIPs(ctx context.Context, logf Logf) []netip.Addr {
 					return d.DialContext(ctx, "udp", server)
 				},
 			}
-			ips, err := resolver.LookupIP(lookupCtx, "ip4", APIHost)
+			ips, err := resolver.LookupIP(lookupCtx, "ip4", host)
 			answers <- answer{ips: ips, err: err}
 		}(server)
 	}
@@ -705,7 +768,7 @@ func resolveRegistrationIPs(ctx context.Context, logf Logf) []netip.Addr {
 	seen := make(map[netip.Addr]bool)
 	var ordered []netip.Addr
 	add := func(ip netip.Addr) {
-		if ip.IsValid() && ip.Is4() && isPinnedIP(ip) && !seen[ip] {
+		if ip.IsValid() && ip.Is4() && slices.Contains(pinned, ip) && !seen[ip] {
 			seen[ip] = true
 			ordered = append(ordered, ip)
 		}
@@ -724,7 +787,7 @@ func resolveRegistrationIPs(ctx context.Context, logf Logf) []netip.Addr {
 				continue
 			}
 			addr = addr.Unmap()
-			if isPinnedIP(addr) {
+			if slices.Contains(pinned, addr) {
 				matched = true
 				add(addr)
 			} else {
@@ -735,17 +798,17 @@ func resolveRegistrationIPs(ctx context.Context, logf Logf) []netip.Addr {
 			confirmed++
 		}
 	}
-	for _, ip := range registrationPinnedIPs {
+	for _, ip := range pinned {
 		add(ip)
 	}
 	slices.SortFunc(ordered, func(a, b netip.Addr) int { return strings.Compare(a.String(), b.String()) })
-	logf.printf("api: bootstrap DNS %d/%d resolvers confirmed a pinned address, %d unexpected answers ignored, %d lookups failed",
-		confirmed, len(registrationDNS), unexpected, failed)
+	logf.printf("api: bootstrap DNS (%s) %d/%d resolvers confirmed a pinned address, %d unexpected answers ignored, %d lookups failed",
+		host, confirmed, len(registrationDNS), unexpected, failed)
 	return ordered
 }
 
 func isPinnedIP(ip netip.Addr) bool {
-	return slices.Contains(registrationPinnedIPs, ip)
+	return slices.Contains(registrationPinnedIPs, ip) || slices.Contains(registrationLegacyPinnedIPs, ip)
 }
 
 func truncate(value string, limit int) string {

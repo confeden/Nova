@@ -57,7 +57,7 @@ func newFakeAPI(t *testing.T, recordKey, peerPEM string) *fakeAPI {
 	}
 	caCert, _ := x509.ParseCertificate(caDER)
 	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	leafTmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: apiHost}, DNSNames: []string{apiHost},
+	leafTmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: apiHost}, DNSNames: []string{apiHost, apiFallbackHost},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
@@ -329,11 +329,22 @@ func TestAPIProxyListAndProxyRoutes(t *testing.T) {
 	for _, r := range routes {
 		labels = append(labels, r.label())
 	}
-	if !reflect.DeepEqual(labels, []string{"proxy http://127.0.0.1:1371", "proxy https://relay.example:8443", "proxy https://relay.example:2053"}) {
+	wantLabels := []string{
+		"proxy http://127.0.0.1:1371",
+		"proxy http://127.0.0.1:1371/" + apiFallbackHost,
+		"proxy https://relay.example:8443",
+		"proxy https://relay.example:8443/" + apiFallbackHost,
+		"proxy https://relay.example:2053",
+		"proxy https://relay.example:2053/" + apiFallbackHost,
+	}
+	if !reflect.DeepEqual(labels, wantLabels) {
 		t.Fatalf("proxy routes = %v", labels)
 	}
-	// A non-200 through one proxy must not skip the next: each proxy is its own group.
-	if routes[0].group() == routes[1].group() {
+	// Primary and fallback hosts share one proxy group; distinct proxies do not.
+	if routes[0].group() != routes[1].group() {
+		t.Fatal("primary and fallback host of one proxy should share a route group")
+	}
+	if routes[0].group() == routes[2].group() {
 		t.Fatal("two proxies share a route group")
 	}
 	if d := (apiRoute{kind: "direct", ip: apiPinnedIPs[0], profile: apiProfiles()[0]}); d.group() != (apiRoute{kind: "direct", ip: apiPinnedIPs[1]}).group() {
@@ -372,7 +383,7 @@ func TestAutoModeSkipsADeadProxyForTheRestOfTheRun(t *testing.T) {
 		t.Fatalf("reachable relay not offered first: %s", r[0].label())
 	}
 	if _, err := c2.doHTTPClient(t.Context(), apiRequest{label: "device", method: http.MethodGet, path: apiRegPath + "/x"},
-		c2.proxies[0], "proxy"); err == nil || !strings.Contains(err.Error(), "outdated-client") {
+		apiHost, c2.proxies[0], "proxy"); err == nil || !strings.Contains(err.Error(), "outdated-client") {
 		t.Fatalf("407 through the relay: %v", err)
 	}
 	if outdated, current := c2.relayState(); !outdated || current != "1.40" {

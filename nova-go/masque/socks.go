@@ -696,26 +696,37 @@ func (rt *socksRuntime) finish(ctx context.Context, listener net.Listener, t *ta
 	return emitExit(rt.em, code, class, t.attempts, nil)
 }
 
+// handoffCells returns IPv4 H3 cells from matrix with non-443 ports ahead of 443.
+// If the matrix has no IPv4 H3 cells, it falls back to the first IPv4 cell forced to H3.
+func handoffCells(matrix []dialSpec) []dialSpec {
+	var non443, port443 []dialSpec
+	for _, c := range matrix {
+		if c.transport == transportH3 && c.endpoint.Addr().Is4() {
+			if c.endpoint.Port() == 443 {
+				port443 = append(port443, c)
+			} else {
+				non443 = append(non443, c)
+			}
+		}
+	}
+	if len(non443) == 0 && len(port443) == 0 {
+		for _, c := range matrix {
+			if c.endpoint.Addr().Is4() {
+				c.transport = transportH3
+				return []dialSpec{c}
+			}
+		}
+		return nil
+	}
+	return append(non443, port443...)
+}
+
 // walk goes through the matrix (cycling it, so SNIs rotate) until a session passes the probe,
 // --max-attempts is spent or --zero-rx-limit sessions stayed silent.
 func (rt *socksRuntime) walk(ctx context.Context) (*session, *tally) {
 	t := newTally()
 	if rt.handoffProxy != nil {
-		var h3Cells []dialSpec
-		for _, c := range rt.matrix {
-			if c.transport == transportH3 && c.endpoint.Addr().Is4() {
-				h3Cells = append(h3Cells, c)
-			}
-		}
-		if len(h3Cells) == 0 {
-			for _, c := range rt.matrix {
-				if c.endpoint.Addr().Is4() {
-					c.transport = transportH3
-					h3Cells = append(h3Cells, c)
-					break
-				}
-			}
-		}
+		h3Cells := handoffCells(rt.matrix)
 		handoffLimit := len(h3Cells)
 		if handoffLimit > 3 {
 			handoffLimit = 3
@@ -1177,20 +1188,101 @@ func (s socksLogger) Errorf(format string, args ...any) {
 // tunnelResolver resolves through the tunnel (or locally with --local-dns), querying every DNS
 // server in parallel and taking the first answer. It prefers an address family the netstack has,
 // IPv4 first (usque returned ips[0], which may be an AAAA the tunnel cannot use).
-type tunnelResolver struct{ rt *socksRuntime }
+type tunnelResolver struct {
+	rt   *socksRuntime
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// tcpDNSMinTimeout bounds DNS over TCP inside the tunnel: it pays for a netstack TCP handshake first,
-// and that handshake alone took 0.2-6 s through CONNECT-IP (measured 2026-09-13, h2 and h3).
-const tcpDNSMinTimeout = 8 * time.Second
+	mu    sync.Mutex
+	cache map[string]dnsCacheEntry
+}
+
+type dnsCacheEntry struct {
+	ip      net.IP
+	expires time.Time
+}
+
+const (
+	dnsCacheTTL        = 30 * time.Second
+	dnsCacheMaxEntries = 512
+	// tcpDNSMinTimeout bounds DNS over TCP inside the tunnel: it pays for a netstack TCP handshake first,
+	// and that handshake alone took 0.2-6 s through CONNECT-IP (measured 2026-09-13, h2 and h3).
+	tcpDNSMinTimeout = 8 * time.Second
+)
+
+func isDNSNotFound(err error) bool {
+	var de *net.DNSError
+	return errors.As(err, &de) && de.IsNotFound
+}
+
+func (r *tunnelResolver) cachedIP(key string) net.IP {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cache == nil {
+		return nil
+	}
+	entry, ok := r.cache[key]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(entry.expires) {
+		delete(r.cache, key)
+		return nil
+	}
+	cp := make(net.IP, len(entry.ip))
+	copy(cp, entry.ip)
+	return cp
+}
+
+func (r *tunnelResolver) storeIP(key string, ip net.IP) {
+	if ip == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cache == nil {
+		r.cache = make(map[string]dnsCacheEntry)
+	}
+	if len(r.cache) >= dnsCacheMaxEntries {
+		now := time.Now()
+		for k, v := range r.cache {
+			if now.After(v.expires) {
+				delete(r.cache, k)
+			}
+		}
+		if len(r.cache) >= dnsCacheMaxEntries {
+			for k := range r.cache {
+				delete(r.cache, k)
+				break
+			}
+		}
+	}
+	cp := make(net.IP, len(ip))
+	copy(cp, ip)
+	r.cache[key] = dnsCacheEntry{ip: cp, expires: time.Now().Add(dnsCacheTTL)}
+}
 
 func (r *tunnelResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+	trimmed := strings.Trim(strings.TrimSpace(name), "[]")
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return ctx, ip, nil
+	}
 	rt := r.rt
 	if !rt.o.localDNS && !rt.serving.Load() {
 		return ctx, nil, errTunnelNotReady
 	}
+	cacheKey := strings.ToLower(trimmed)
+	if ip := r.cachedIP(cacheKey); ip != nil {
+		return ctx, ip, nil
+	}
 	ip, err := r.lookup(ctx, name, "", rt.o.dnsTimeout)
-	if ip != nil || rt.o.localDNS || ctx.Err() != nil {
-		return ctx, ip, err
+	if ip != nil {
+		r.storeIP(cacheKey, ip)
+		return ctx, ip, nil
+	}
+	// An authoritative NXDOMAIN is a real answer, not UDP silence: retrying it over TCP inside the
+	// tunnel only stalls for tcpDNSMinTimeout (8 s, G82).
+	if rt.o.localDNS || ctx.Err() != nil || isDNSNotFound(err) {
+		return ctx, nil, err
 	}
 	// UDP through the tunnel can be dead while TCP is not: an H2 CONNECT-IP session on 2026-09-13 left
 	// the helper's DNS probe silent, passed its TCP probe, and then answered every SOCKS request by
@@ -1202,6 +1294,7 @@ func (r *tunnelResolver) Resolve(ctx context.Context, name string) (context.Cont
 	}
 	tcpIP, tcpErr := r.lookup(ctx, name, "tcp", tcpTimeout)
 	if tcpIP != nil {
+		r.storeIP(cacheKey, tcpIP)
 		rt.log.Debug("DNS over UDP in the tunnel failed, TCP answered", "name", name, "udp_err", err)
 		return ctx, tcpIP, nil
 	}
@@ -1211,24 +1304,45 @@ func (r *tunnelResolver) Resolve(ctx context.Context, name string) (context.Cont
 	return ctx, nil, err
 }
 
+func (r *tunnelResolver) activeDNSServers() []netip.Addr {
+	rt := r.rt
+	if rt.o.localDNS {
+		return rt.dnsList
+	}
+	filtered := make([]netip.Addr, 0, len(rt.dnsList))
+	for _, s := range rt.dnsList {
+		if (s.Is4() && rt.hasV4) || (s.Is6() && rt.hasV6) {
+			filtered = append(filtered, s)
+		}
+	}
+	if len(filtered) > 0 {
+		return filtered
+	}
+	return rt.dnsList
+}
+
 // lookup queries every DNS server in parallel and returns the first usable address. A non-empty
 // forceNetwork replaces the network Go's resolver asks for ("tcp": a stream connection, which the
 // resolver frames as DNS over TCP because a netstack TCP conn is not a PacketConn).
 func (r *tunnelResolver) lookup(ctx context.Context, name, forceNetwork string, timeout time.Duration) (net.IP, error) {
 	rt := r.rt
+	servers := r.activeDNSServers()
 	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	type answer struct {
 		ip  net.IP
 		err error
 	}
-	answers := make(chan answer, len(rt.dnsList))
-	for _, server := range rt.dnsList {
+	answers := make(chan answer, len(servers))
+	for _, server := range servers {
 		serverAddr := netip.AddrPortFrom(server, 53).String()
 		go func() {
 			resolver := &net.Resolver{PreferGo: true, Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
 				if forceNetwork != "" {
 					network = forceNetwork
+				}
+				if r.dial != nil {
+					return r.dial(dctx, network, serverAddr)
 				}
 				if rt.o.localDNS {
 					return (&net.Dialer{}).DialContext(dctx, network, serverAddr)
@@ -1244,10 +1358,13 @@ func (r *tunnelResolver) lookup(ctx context.Context, name, forceNetwork string, 
 		}()
 	}
 	var lastErr error
-	for range rt.dnsList {
+	for range servers {
 		a := <-answers
 		if a.ip != nil {
 			return a.ip, nil
+		}
+		if isDNSNotFound(a.err) {
+			return nil, a.err
 		}
 		if a.err != nil {
 			lastErr = a.err

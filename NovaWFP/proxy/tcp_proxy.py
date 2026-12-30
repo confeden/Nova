@@ -2600,8 +2600,8 @@ class UnlistedConnectProxy:
             await writer.drain()
             hello = await self.owner._read_tls_client_hello(reader)
             labels = self._vpn_labels()
-            if _unlisted._is_ip_literal(host) or host.endswith((".ru", ".su", ".local", ".lan")):
-                labels = []  # not what this proxy is for: direct only, as before the proxy existed
+            if _unlisted._is_ip_literal(host) or host.endswith((".local", ".lan", ".internal", ".home", ".home.arpa", ".localdomain")):
+                labels = []  # local-network and IP literals stay direct-only; unlisted .ru/.su hedge to VPN when direct fails (explicit Russian excludes stay DIRECT via list/exclude.txt)
             prefer_vpn = bool(labels) and self.memory.get(host) == "vpn"
             result = None
             try:

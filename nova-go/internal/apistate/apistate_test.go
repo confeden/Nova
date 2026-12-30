@@ -97,3 +97,23 @@ func TestProxyKeyDropsCredentials(t *testing.T) {
 		t.Fatal("bare host or empty input mishandled")
 	}
 }
+
+func TestWinnerHostRoundTripAndLegacy(t *testing.T) {
+	s, _ := newTestStore(t)
+	s.NoteWinnerHost("api.devices.cloudflare.com", "162.159.137.105", "chrome-multisplit-681")
+	host, ip, profile, ok := s.WinnerHost()
+	if !ok || host != "api.devices.cloudflare.com" || ip != "162.159.137.105" || profile != "chrome-multisplit-681" {
+		t.Fatalf("winner host = %q %q %q %v", host, ip, profile, ok)
+	}
+	if ip2, p2, ok2 := s.Winner(); !ok2 || ip2 != ip || p2 != profile {
+		t.Fatalf("legacy Winner() = %q %q %v", ip2, p2, ok2)
+	}
+	// Legacy JSON without host field still loads cleanly.
+	if err := os.WriteFile(s.path, []byte(`{"winner":{"ip":"104.16.24.84","profile":"p1","at":1800000000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host, ip, profile, ok = s.WinnerHost()
+	if !ok || host != "" || ip != "104.16.24.84" || profile != "p1" {
+		t.Fatalf("legacy entry = %q %q %q %v", host, ip, profile, ok)
+	}
+}

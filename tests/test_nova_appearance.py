@@ -20,9 +20,10 @@ import nova_appearance as appearance  # noqa: E402
 
 def test_owner_defaults_do_not_override_explicit_preferences(tmp_path):
     path = tmp_path / "appearance.json"
-    defaults = appearance.load_preferences(path)
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=None):
+        defaults = appearance.load_preferences(path)
     assert defaults["texture"] == "marble"
-    assert (defaults["theme"], defaults["accent_hue"]) == ("hue27", 27)
+    assert (defaults["theme"], defaults["accent_hue"], defaults["accent_hue_custom"]) == ("hue27", 27, False)
     assert (defaults["brightness"], defaults["saturation"], defaults["speed"], defaults["warp"]) == (80, 100, 25, 15)
     assert defaults["limit_30fps"] is True
     assert defaults["random_texture_on_start"] is True
@@ -30,9 +31,83 @@ def test_owner_defaults_do_not_override_explicit_preferences(tmp_path):
     assert defaults['random_texture_on_start'] is True
     assert defaults["immersion"] is True
     path.write_text(json.dumps({"texture": "none", "immersion": False}), encoding="utf-8")
-    saved = appearance.load_preferences(path)
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=None):
+        saved = appearance.load_preferences(path)
     assert saved["texture"] == "none"
     assert saved["immersion"] is False
+
+
+def test_windows_accent_hue_reads_abgr_and_argb_fallbacks():
+    dwm = r"Software\Microsoft\Windows\DWM"
+    exp = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"
+    expected_blue_hue = appearance.hue_of_color("#0078D4")
+
+    # AccentColor (ABGR): 0xFFD47800 -> #0078D4
+    assert appearance.windows_accent_hue(
+        reader=lambda k, v: 0xFFD47800 if (k, v) == (dwm, "AccentColor") else None
+    ) == expected_blue_hue
+
+    # Fallback to Explorer\Accent\AccentColorMenu (ABGR) when DWM AccentColor is missing
+    assert appearance.windows_accent_hue(
+        reader=lambda k, v: 0xFFD47800 if (k, v) == (exp, "AccentColorMenu") else None
+    ) == expected_blue_hue
+
+    # Fallback to DWM ColorizationColor (ARGB): 0xC40078D4 -> #0078D4
+    assert appearance.windows_accent_hue(
+        reader=lambda k, v: 0xC40078D4 if (k, v) == (dwm, "ColorizationColor") else None
+    ) == expected_blue_hue
+
+    # Grey/black/white values are ignored and fall through to next key or None
+    assert appearance.windows_accent_hue(
+        reader=lambda k, v: 0xFF808080 if (k, v) == (dwm, "AccentColor") else (
+            0xC40078D4 if (k, v) == (dwm, "ColorizationColor") else None
+        )
+    ) == expected_blue_hue
+    assert appearance.windows_accent_hue(reader=lambda _k, _v: 0xFF808080) is None
+
+    def _raise(_k, _v):
+        raise OSError("missing")
+    assert appearance.windows_accent_hue(reader=_raise) is None
+
+
+def test_windows_accent_default_and_user_override_precedence(tmp_path):
+    path = tmp_path / "appearance.json"
+
+    # Missing file adopts Windows accent color with accent_hue_custom=False
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=37):
+        prefs = appearance.load_preferences(path)
+        assert (prefs["accent_hue"], prefs["theme"], prefs["accent_hue_custom"]) == (37, "hue37", False)
+        started = appearance.startup_preferences(path, choose=lambda c: c[0])
+        assert (started["accent_hue"], started["accent_hue_custom"]) == (37, False)
+
+    # Follows Windows accent change when accent_hue_custom is False
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=12):
+        updated = appearance.load_preferences(path)
+        assert (updated["accent_hue"], updated["theme"], updated["accent_hue_custom"]) == (12, "hue12", False)
+
+    # Falls back to Nova default (27) when Windows accent is unavailable
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=None):
+        fallback = appearance.load_preferences(path)
+        assert (fallback["accent_hue"], fallback["theme"], fallback["accent_hue_custom"]) == (27, "hue27", False)
+
+    # Explicit user choice (including choosing 27) overrides Windows accent
+    appearance.save_preferences(path, {"accent_hue": 27, "accent_hue_custom": True})
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=37):
+        pinned = appearance.load_preferences(path)
+        assert (pinned["accent_hue"], pinned["theme"], pinned["accent_hue_custom"]) == (27, "hue27", True)
+
+    # Legacy file without accent_hue_custom: non-default hue preserved, default hue follows Windows
+    legacy_custom = tmp_path / "legacy_custom.json"
+    legacy_custom.write_text(json.dumps({"accent_hue": 40, "texture": "marble"}), encoding="utf-8")
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=37):
+        loaded = appearance.load_preferences(legacy_custom)
+        assert (loaded["accent_hue"], loaded["accent_hue_custom"]) == (40, True)
+
+    legacy_default = tmp_path / "legacy_default.json"
+    legacy_default.write_text(json.dumps({"accent_hue": 27, "texture": "marble"}), encoding="utf-8")
+    with mock.patch.object(appearance, "windows_accent_hue", return_value=37):
+        loaded = appearance.load_preferences(legacy_default)
+        assert (loaded["accent_hue"], loaded["accent_hue_custom"]) == (37, False)
 import nova_native_render as native  # noqa: E402
 import nova_fractal as fractal  # noqa: E402
 from nova_desktop_ui import supernova_icon  # noqa: E402

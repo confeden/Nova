@@ -17,7 +17,7 @@ Upstream: `https://github.com/python-hyper/h2`, `https://github.com/python-hyper
 
 `bin/nova-proxy.exe`
 Standalone Nova protocol helper, GPL-3.0, source and license in `nova-proxy/`.
-Embeds Mihomo v1.19.33 — `https://github.com/MetaCubeX/mihomo` — GPL-3.0.
+Embeds Mihomo v1.19.36 — `https://github.com/MetaCubeX/mihomo` — GPL-3.0.
 Local license: `licenses/third_party/GPL-3.0.txt`; dependency license/notice texts:
 `licenses/third_party/mihomo-dependencies.txt`.
 
@@ -40,7 +40,7 @@ License family used for notice purposes: LGPL-3.0
 Local notice text: `licenses/third_party/LGPL-3.0.txt`
 
 `bin/wireproxy-awg.exe`
-Upstream: `https://github.com/artem-russkikh/wireproxy-awg`
+Upstream: `https://github.com/artem-russkikh/wireproxy-awg` (v1.0.18)
 License: ISC
 Local notice text: `licenses/third_party/wireproxy-awg-ISC.txt`
 
@@ -104,8 +104,8 @@ and each upstream at the address listed above.
 
 `bin/tor/nova-tor.exe`, `bin/tor/nova-lyrebird.exe`, `bin/tor/geoip`,
 `bin/tor/geoip6`, `bin/tor/pt_config.json`
-Unmodified files from the official Tor Expert Bundle 15.0.22 (tor 0.4.9.12,
-lyrebird 0.8.1), renamed from `tor.exe` and `lyrebird.exe` so that Nova never
+Unmodified files from the official Tor Expert Bundle 16.0.4 (tor 0.4.9.18,
+lyrebird 0.10.0), renamed from `tor.exe` and `lyrebird.exe` so that Nova never
 stops a Tor installation that belongs to the user. They run as separate
 programs.
 Upstream: `https://www.torproject.org/download/tor/`
@@ -130,14 +130,15 @@ Local notice text: `licenses/third_party/Flowseal-tg-ws-proxy-MIT.txt`
 ## Other bundled third-party components
 
 `bin/opera-proxy.windows-amd64.exe`
-Third-party Opera proxy component used by Nova. This component remains subject
+Third-party Opera proxy component used by Nova (`https://github.com/Alexey71/opera-proxy`,
+v1.35.0). This component remains subject
 to the terms and license conditions of its upstream project and its own
 dependencies.
 
 `bin/warp-cli.exe`, `bin/warp-svc.exe`,
 `bin/aws_lc_fips_0_14_2_crypto.dll`, `bin/wintun.dll`
 Files taken from the official Cloudflare WARP distribution (client version
-2026.8.2033.1). These files remain subject to Cloudflare's terms and to any
+2026.9.4083.0). These files remain subject to Cloudflare's terms and to any
 upstream component licenses applicable to the shipped runtime.
 Reference links:
 - https://developers.cloudflare.com/warp-client/

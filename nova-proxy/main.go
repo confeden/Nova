@@ -30,7 +30,7 @@ import (
 
 var version = "dev"
 
-const coreVersion = "1.19.33"
+const coreVersion = "1.19.36"
 const maxInput = 8 * 1024 * 1024
 
 type ImportResult struct {

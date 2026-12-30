@@ -44,7 +44,10 @@ type APIResponse struct {
 
 // newAPIHTTPRequest builds the request with register.go's header set. CF-Client-Version keeps the
 // case the real OkHttp client sends; net/http would otherwise canonicalise it to Cf-Client-Version.
-func newAPIHTTPRequest(ctx context.Context, apiReq APIRequest) (*http.Request, error) {
+func newAPIHTTPRequest(ctx context.Context, host string, apiReq APIRequest) (*http.Request, error) {
+	if host == "" {
+		host = APIHost
+	}
 	method := strings.ToUpper(strings.TrimSpace(apiReq.Method))
 	if method == "" {
 		method = http.MethodPost
@@ -56,7 +59,7 @@ func newAPIHTTPRequest(ctx context.Context, apiReq APIRequest) (*http.Request, e
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+APIHost+path, bytes.NewReader(apiReq.Body))
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, bytes.NewReader(apiReq.Body))
 	if err != nil {
 		return nil, err
 	}
@@ -75,18 +78,21 @@ func newAPIHTTPRequest(ctx context.Context, apiReq APIRequest) (*http.Request, e
 // tlsExchange runs uTLS over conn (a raw, fragmented or tunnelled TCP stream), then one request.
 // The parrots for Chrome and Firefox offer h2 in ALPN and Cloudflare picks it, so the request is
 // spoken as HTTP/2 when negotiated and as HTTP/1.1 otherwise. Certificates are verified against
-// APIHost; the pinned address never relaxes that.
-func tlsExchange(ctx context.Context, conn net.Conn, helloID utls.ClientHelloID, handshakeTimeout time.Duration, apiReq APIRequest, roots *x509.CertPool) (*APIResponse, error) {
-	return tlsExchangeGated(ctx, conn, helloID, handshakeTimeout, apiReq, roots, nil)
+// host; the pinned address never relaxes that.
+func tlsExchange(ctx context.Context, conn net.Conn, host string, helloID utls.ClientHelloID, handshakeTimeout time.Duration, apiReq APIRequest, roots *x509.CertPool) (*APIResponse, error) {
+	return tlsExchangeGated(ctx, conn, host, helloID, handshakeTimeout, apiReq, roots, nil)
 }
 
 // tlsExchangeGated is tlsExchange with an apiGate between the handshake and the request. Parallel
 // attempts share one gate so that only one of them sends a request at a time: a registration is a
 // POST that creates a device, and two completed handshakes must not make two devices. The gate hears
 // the outcome before it lets the next attempt in, so the next one sees an answered call.
-func tlsExchangeGated(ctx context.Context, conn net.Conn, helloID utls.ClientHelloID, handshakeTimeout time.Duration, apiReq APIRequest, roots *x509.CertPool, gate apiGate) (resp *APIResponse, err error) {
+func tlsExchangeGated(ctx context.Context, conn net.Conn, host string, helloID utls.ClientHelloID, handshakeTimeout time.Duration, apiReq APIRequest, roots *x509.CertPool, gate apiGate) (resp *APIResponse, err error) {
+	if host == "" {
+		host = APIHost
+	}
 	uconn := utls.UClient(conn, &utls.Config{
-		ServerName: APIHost,
+		ServerName: host,
 		NextProtos: []string{"http/1.1"},
 		MinVersion: utls.VersionTLS12,
 		MaxVersion: utls.VersionTLS13,
@@ -109,7 +115,7 @@ func tlsExchangeGated(ctx context.Context, conn net.Conn, helloID utls.ClientHel
 		return nil, fmt.Errorf("set request deadline: %w", err)
 	}
 
-	req, err := newAPIHTTPRequest(ctx, apiReq)
+	req, err := newAPIHTTPRequest(ctx, host, apiReq)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
@@ -157,7 +163,10 @@ func readAPIResponse(resp *http.Response) (*APIResponse, error) {
 
 // doPlain is an ordinary HTTPS request with the system resolver and Go's TLS stack. It exists for
 // runs where the API is known to be reachable without obfuscation (inside a tunnel).
-func doPlain(ctx context.Context, apiReq APIRequest, hooks *testHooks) (*APIResponse, error) {
+func doPlain(ctx context.Context, host string, apiReq APIRequest, hooks *testHooks) (*APIResponse, error) {
+	if host == "" {
+		host = APIHost
+	}
 	transport := &http.Transport{
 		Proxy:                 nil,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: hooks.roots},
@@ -177,7 +186,7 @@ func doPlain(ctx context.Context, apiReq APIRequest, hooks *testHooks) (*APIResp
 	defer transport.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	req, err := newAPIHTTPRequest(ctx, apiReq)
+	req, err := newAPIHTTPRequest(ctx, host, apiReq)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
@@ -189,7 +198,11 @@ func doPlain(ctx context.Context, apiReq APIRequest, hooks *testHooks) (*APIResp
 	if err != nil {
 		return nil, err
 	}
-	out.Via = "plain"
+	if host == APIHost {
+		out.Via = "plain"
+	} else {
+		out.Via = "plain/" + host
+	}
 	return out, nil
 }
 

@@ -71,10 +71,10 @@ func TestDirectRaceDoesNotWaitOutAStalledAddress(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 4*time.Second {
 		t.Fatalf("took %s: the stalled address was waited out (its handshake timeout is 9 s)", elapsed)
 	}
-	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Via, apiPinnedIPs[1].String()+"/") {
+	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Via, apiHost+"/"+apiPinnedIPs[1].String()+"/") {
 		t.Fatalf("answer = %d via %q, want the second address", resp.StatusCode, resp.Via)
 	}
-	if w := c.winnerLabel(); !strings.HasPrefix(w, apiPinnedIPs[1].String()+"/") {
+	if w := c.winnerLabel(); !strings.HasPrefix(w, apiHost+"/"+apiPinnedIPs[1].String()+"/") {
 		t.Fatalf("winner = %q", w)
 	}
 }
@@ -105,7 +105,7 @@ func TestUnreachableErrorStartsWithASummary(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	n := strconv.Itoa(len(apiProfiles()))
-	want := "direct " + apiPinnedIPs[0].String() + ": " + n + "xtcp-dial; direct " + apiPinnedIPs[1].String() + ": " + n + "xtcp-dial"
+	want := "direct " + apiDevicesPinnedIPs[0].String() + ": " + n + "xtcp-dial; direct " + apiDevicesPinnedIPs[1].String() + ": " + n + "xtcp-dial"
 	if !strings.Contains(err.Error(), ErrAPIUnreachable.Error()+": "+want) {
 		t.Fatalf("err = %q, want it to lead with %q", err.Error(), want)
 	}
@@ -121,10 +121,113 @@ func TestRoutesInterleaveAddressesAndRememberTheWinner(t *testing.T) {
 	if routes[0].profile.label != routes[1].profile.label || routes[0].ip == routes[1].ip {
 		t.Fatalf("first two routes = %s, %s: want one profile on both addresses", routes[0].label(), routes[1].label())
 	}
-	c.state.NoteWinner(apiPinnedIPs[1].String(), "chrome-multisplit-540")
+	c.state.NoteWinnerHost(apiHost, apiPinnedIPs[1].String(), "chrome-multisplit-540")
 	routes = c.routes(t.Context())
-	if routes[0].label() != apiPinnedIPs[1].String()+"/chrome-multisplit-540" || len(routes) != 2*len(apiProfiles()) {
+	wantTotal := (len(apiDevicesPinnedIPs) + len(apiLegacyPinnedIPs)) * len(apiProfiles())
+	if routes[0].label() != apiHost+"/"+apiPinnedIPs[1].String()+"/chrome-multisplit-540" || len(routes) != wantTotal {
 		t.Fatalf("remembered route not first: %s (%d routes)", routes[0].label(), len(routes))
+	}
+	// Legacy entry without host matches by ip/profile suffix.
+	c.state.NoteWinner(apiLegacyPinnedIPs[0].String(), "chrome-multisplit-540")
+	routes = c.routes(t.Context())
+	if routes[0].label() != apiFallbackHost+"/"+apiLegacyPinnedIPs[0].String()+"/chrome-multisplit-540" {
+		t.Fatalf("legacy remembered route not first: %s", routes[0].label())
+	}
+}
+
+func TestDirectFallsBackToLegacyHostOnlyOnTransportError(t *testing.T) {
+	api := newFakeAPI(t, "", "peer")
+	c := newRaceClient(t, api, false)
+	c.hedgeStep = time.Millisecond
+	// Fail all primary IPs at TCP dial so direct must fall back to api.cloudflareclient.com.
+	c.directDial = func(ctx context.Context, ip netip.Addr) (net.Conn, error) {
+		if ip == apiDevicesPinnedIPs[0] || ip == apiDevicesPinnedIPs[1] {
+			return nil, errors.New("primary blocked")
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", api.addr())
+	}
+	resp, err := c.do(t.Context(), raceRequest())
+	if err != nil {
+		t.Fatalf("fallback failed: %v", err)
+	}
+	if !strings.HasPrefix(resp.Via, apiFallbackHost+"/") {
+		t.Fatalf("via = %q, want fallback host %s", resp.Via, apiFallbackHost)
+	}
+
+	// Non-200 HTTP answer on primary must NOT retry on the fallback host.
+	badAPI := newFakeAPI(t, "", "peer")
+	badAPI.mu.Lock()
+	badAPI.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badAPI.mu.Lock()
+		badAPI.requests = append(badAPI.requests, r.Method+" "+r.URL.Path)
+		badAPI.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"success":false,"errors":["bad"]}`)
+	})
+	badAPI.mu.Unlock()
+	c2 := newRaceClient(t, badAPI, false)
+	resp2, err := c2.do(t.Context(), raceRequest())
+	if err != nil || resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resp2=%+v err=%v", resp2, err)
+	}
+	badAPI.mu.Lock()
+	n := len(badAPI.requests)
+	badAPI.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("server saw %d requests, want 1 (HTTP 400 ends the direct group)", n)
+	}
+}
+
+func TestProxy403FallsBackToLegacyHost(t *testing.T) {
+	api := newFakeAPI(t, "", "peer")
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				n, err := c.Read(buf)
+				if err != nil {
+					return
+				}
+				line := strings.SplitN(string(buf[:n]), "\r\n", 2)[0]
+				if strings.Contains(line, apiHost+":443") {
+					_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				if strings.Contains(line, apiFallbackHost+":443") {
+					up, err := net.Dial("tcp4", api.addr())
+					if err != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+					go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
+					_, _ = io.Copy(c, up)
+				}
+			}(conn)
+		}
+	}()
+	c, err := newAPIClient(APIModeProxy, []string{"http://" + ln.Addr().String()}, NewLogger(io.Discard, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.state = nil
+	c.rootCAs = api.roots
+	resp, err := c.do(t.Context(), raceRequest())
+	if err != nil {
+		t.Fatalf("proxy fallback failed: %v", err)
+	}
+	if !strings.HasSuffix(resp.Via, "/"+apiFallbackHost) {
+		t.Fatalf("via = %q, want fallback host %s", resp.Via, apiFallbackHost)
 	}
 }
 

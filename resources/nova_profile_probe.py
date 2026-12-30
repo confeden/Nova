@@ -37,6 +37,10 @@ def https_status(port, target, budget):
         raise ValueError('SOCKS domain exceeds 255 bytes')
     deadline = Deadline(budget)
     with socket.create_connection(('127.0.0.1', int(port)), timeout=deadline.timeout(cap=1.5)) as raw:
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         raw.settimeout(deadline.timeout())
         raw.sendall(b'\x05\x01\x00')
         if _recv_exact(raw, 2, deadline) != b'\x05\x00':

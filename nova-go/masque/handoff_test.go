@@ -170,3 +170,33 @@ func TestSwitchablePacketConnConcurrentDirectSwitch(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHandoffCellsPreferNon443(t *testing.T) {
+	targets := []endpointTarget{
+		{addr: netip.MustParseAddr("162.159.198.2"), noH2: false},
+	}
+	matrix := buildMatrix(targets, []int{443, 8443, 4443}, TransportAuto)
+	got := handoffCells(matrix)
+	if len(got) != 3 {
+		t.Fatalf("handoffCells len = %d, want 3: %v", len(got), got)
+	}
+	wantPorts := []uint16{8443, 4443, 443}
+	for i, want := range wantPorts {
+		if got[i].endpoint.Port() != want || got[i].transport != transportH3 {
+			t.Fatalf("handoffCells[%d] = %v, want h3 port %d", i, got[i], want)
+		}
+	}
+
+	// Only H2 on 443 in matrix -> falls back to that IPv4 cell forced to H3.
+	h2Only := []dialSpec{{endpoint: netip.MustParseAddrPort("162.159.198.2:443"), transport: transportH2}}
+	fb := handoffCells(h2Only)
+	if len(fb) != 1 || fb[0].transport != transportH3 || fb[0].endpoint.Port() != 443 {
+		t.Fatalf("handoffCells h2Only fallback = %v", fb)
+	}
+
+	// IPv6-only matrix -> nil.
+	v6Only := []dialSpec{{endpoint: netip.MustParseAddrPort("[2606:4700:103::2]:443"), transport: transportH3}}
+	if got := handoffCells(v6Only); got != nil {
+		t.Fatalf("handoffCells v6Only = %v, want nil", got)
+	}
+}

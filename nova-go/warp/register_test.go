@@ -84,7 +84,7 @@ func TestRandomSerialFormat(t *testing.T) {
 }
 
 func TestAPIRequestHeadersGolden(t *testing.T) {
-	req, err := newAPIHTTPRequest(context.Background(), APIRequest{Body: []byte(`{}`)})
+	req, err := newAPIHTTPRequest(context.Background(), APIHost, APIRequest{Body: []byte(`{}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestAPIRequestHeadersGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "POST /v0a4471/reg HTTP/1.1\r\n" +
-		"Host: api.cloudflareclient.com\r\n" +
+		"Host: " + APIHost + "\r\n" +
 		"User-Agent: WARP for Android\r\n" +
 		"Content-Length: 2\r\n" +
 		"Accept: application/json\r\n" +
@@ -107,7 +107,7 @@ func TestAPIRequestHeadersGolden(t *testing.T) {
 		t.Fatalf("request mismatch\n got: %q\nwant: %q", wire.String(), want)
 	}
 
-	authed, err := newAPIHTTPRequest(context.Background(), APIRequest{Method: "put", Path: "v0a4471/reg/dev/account", AuthToken: " tok "})
+	authed, err := newAPIHTTPRequest(context.Background(), APIHost, APIRequest{Method: "put", Path: "v0a4471/reg/dev/account", AuthToken: " tok "})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,16 +155,20 @@ func TestProfileTableMatchesAndroid(t *testing.T) {
 }
 
 func TestPinnedAddressesAndBootstrapDNS(t *testing.T) {
-	wantIPs := []netip.Addr{netip.MustParseAddr("104.16.24.84"), netip.MustParseAddr("104.16.192.82")}
-	if len(registrationPinnedIPs) != 2 || registrationPinnedIPs[0] != wantIPs[0] || registrationPinnedIPs[1] != wantIPs[1] {
-		t.Fatalf("pinned = %v", registrationPinnedIPs)
+	wantPrimary := []netip.Addr{netip.MustParseAddr("162.159.137.105"), netip.MustParseAddr("162.159.138.105")}
+	wantLegacy := []netip.Addr{netip.MustParseAddr("104.16.24.84"), netip.MustParseAddr("104.16.192.82")}
+	if len(registrationPinnedIPs) != 2 || registrationPinnedIPs[0] != wantPrimary[0] || registrationPinnedIPs[1] != wantPrimary[1] {
+		t.Fatalf("primary pinned = %v", registrationPinnedIPs)
+	}
+	if len(registrationLegacyPinnedIPs) != 2 || registrationLegacyPinnedIPs[0] != wantLegacy[0] || registrationLegacyPinnedIPs[1] != wantLegacy[1] {
+		t.Fatalf("legacy pinned = %v", registrationLegacyPinnedIPs)
 	}
 	wantDNS := "1.1.1.1:53,1.0.0.1:53,8.8.8.8:53,8.8.4.4:53"
 	if got := strings.Join(registrationDNS, ","); got != wantDNS {
 		t.Fatalf("dns = %s", got)
 	}
-	if isPinnedIP(netip.MustParseAddr("162.159.137.105")) || !isPinnedIP(wantIPs[1]) {
-		t.Fatal("isPinnedIP disagrees with the pinned list")
+	if !isPinnedIP(wantPrimary[0]) || !isPinnedIP(wantLegacy[1]) || isPinnedIP(netip.MustParseAddr("1.2.3.4")) {
+		t.Fatal("isPinnedIP disagrees with the pinned lists")
 	}
 }
 

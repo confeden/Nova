@@ -147,9 +147,10 @@ class StartupAppearanceTests(unittest.TestCase):
     def test_owner_defaults_and_opt_in_randomization(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'appearance.json'
-            prefs = appearance.startup_preferences(path, choose=lambda candidates: 'marble')
+            with patch.object(appearance, 'windows_accent_hue', return_value=None):
+                prefs = appearance.startup_preferences(path, choose=lambda candidates: 'marble')
             self.assertEqual((prefs['theme'], prefs['accent_hue'], prefs['brightness'], prefs['speed'], prefs['warp']),
-                             ('hue27', 27, 80, 25, 30))
+                             ('hue27', 27, 80, 25, 15))
             self.assertTrue(appearance.DEFAULT_PREFERENCES['random_texture_on_start'])
             path.unlink(missing_ok=True)
             appearance.save_preferences(path, dict(appearance.DEFAULT_PREFERENCES, random_texture_on_start=False))

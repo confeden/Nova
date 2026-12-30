@@ -25,8 +25,10 @@ import (
 )
 
 const (
-	// APIHost is the Cloudflare client API. It is SNI-filtered from Russia, hence the tiers below.
-	APIHost = "api.cloudflareclient.com"
+	// APIHost is the current Cloudflare One / WARP client API domain (2026.6+); APIFallbackHost is
+	// the legacy domain kept as a fallback if the primary is unreachable.
+	APIHost         = "api.devices.cloudflare.com"
+	APIFallbackHost = "api.cloudflareclient.com"
 	// RegistrationPath pairs with ClientVersion; the warp-plus copy (v0a4005) is stale.
 	RegistrationPath = "/v0a4471/reg"
 	ClientVersion    = "a-6.35-4471"
@@ -58,10 +60,21 @@ var (
 		"8.8.4.4:53",
 	}
 	registrationPinnedIPs = []netip.Addr{
+		netip.MustParseAddr("162.159.137.105"),
+		netip.MustParseAddr("162.159.138.105"),
+	}
+	registrationLegacyPinnedIPs = []netip.Addr{
 		netip.MustParseAddr("104.16.24.84"),
 		netip.MustParseAddr("104.16.192.82"),
 	}
 )
+
+func pinnedIPsForHost(host string) []netip.Addr {
+	if host == APIFallbackHost {
+		return registrationLegacyPinnedIPs
+	}
+	return registrationPinnedIPs
+}
 
 // registrationRequest is the body of POST /reg. Field order is the wire order.
 type registrationRequest struct {

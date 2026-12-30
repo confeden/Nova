@@ -45,8 +45,8 @@ import (
 const (
 	handoffBootstrapTimeout = 5 * time.Second
 	handoffSettleTimeout    = 1000 * time.Millisecond
-	handoffMigrateTimeout   = 10 * time.Second
-	handoffMigrateTryBudget = 1800 * time.Millisecond
+	handoffMigrateTimeout   = 5 * time.Second
+	handoffMigrateTryBudget = 1500 * time.Millisecond
 	handoffProbeInterval    = 200 * time.Millisecond
 	handoffSTUNSettleDelay  = 60 * time.Millisecond
 	handoffSTUNIdleReopen   = 15 * time.Second

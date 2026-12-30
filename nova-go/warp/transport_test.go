@@ -62,7 +62,7 @@ func newTestPKI(t *testing.T) *testPKI {
 	leafTemplate := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: APIHost},
-		DNSNames:     []string{APIHost},
+		DNSNames:     []string{APIHost, APIFallbackHost},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
@@ -318,7 +318,7 @@ func (p *fakeProxy) serve(c net.Conn, upstream, wantAuth string, refuse func(w i
 	defer c.Close()
 	br := bufio.NewReader(c)
 	req, err := http.ReadRequest(br)
-	if err != nil || req.Method != http.MethodConnect || req.Host != APIHost+":443" {
+	if err != nil || req.Method != http.MethodConnect || (req.Host != APIHost+":443" && req.Host != APIFallbackHost+":443") {
 		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return
 	}

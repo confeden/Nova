@@ -413,12 +413,15 @@ def parse_probe_output(lines, keys):
 
 
 def probe_runner(engine, proxy_of, *, interface_provider=None, workers=16, timeout_sec=9,
-                 popen=subprocess.Popen):
+                 popen=subprocess.Popen, stop_after_alive=None, alive_grace_sec=0.8):
     """A `probe(keys, should_stop)` for `scan` running `nova-proxy probe-list` once per batch.
 
     `proxy_of(key)` gives the Mihomo map to probe (None skips the key). The helper is killed when
-    `should_stop()` turns true; what it already answered is kept.
+    `should_stop()` turns true; what it already answered is kept. When `stop_after_alive` is set
+    (> 0), the batch stops early after that many live nodes plus a short grace window (or at 3 live).
     """
+    early_target = int(stop_after_alive) if stop_after_alive and int(stop_after_alive) > 0 else 0
+    grace_sec = max(0.0, float(alive_grace_sec))
 
     def probe(keys, should_stop):
         items = []
@@ -433,8 +436,39 @@ def probe_runner(engine, proxy_of, *, interface_provider=None, workers=16, timeo
         payload = json.dumps({"proxies": [proxy for _key, proxy in items]}).encode("utf-8")
         process = popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        state_lock = threading.Lock()
         lines = []
-        reader = threading.Thread(target=lambda: lines.extend(process.stdout), daemon=True)
+        alive_seen = 0
+        first_alive_at = None
+
+        def _read_stdout():
+            nonlocal alive_seen, first_alive_at
+            for raw_line in process.stdout:
+                is_ok = False
+                if early_target:
+                    try:
+                        row = json.loads(raw_line)
+                        is_ok = isinstance(row, dict) and row.get("ok") is True
+                    except (ValueError, TypeError):
+                        is_ok = False
+                with state_lock:
+                    lines.append(raw_line)
+                    if is_ok:
+                        alive_seen += 1
+                        if first_alive_at is None:
+                            first_alive_at = time.monotonic()
+
+        def _enough_alive():
+            if not early_target:
+                return False
+            with state_lock:
+                count = alive_seen
+                first = first_alive_at
+            if count >= max(early_target, 3):
+                return True
+            return count >= early_target and first is not None and (time.monotonic() - first) >= grace_sec
+
+        reader = threading.Thread(target=_read_stdout, daemon=True)
         try:
             try:
                 process.stdin.write(payload)
@@ -444,14 +478,16 @@ def probe_runner(engine, proxy_of, *, interface_provider=None, workers=16, timeo
             reader.start()
             hard_stop = time.monotonic() + timeout_sec * (len(items) // max(1, workers) + 3) + 10
             while process.poll() is None:
-                if should_stop() or time.monotonic() > hard_stop:
+                if should_stop() or _enough_alive() or time.monotonic() > hard_stop:
                     process.kill()
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
             reader.join(timeout=2.0)
         finally:
             if process.poll() is None:
                 process.kill()
-        return parse_probe_output(list(lines), [key for key, _proxy in items])
+        with state_lock:
+            collected = list(lines)
+        return parse_probe_output(collected, [key for key, _proxy in items])
 
     return probe

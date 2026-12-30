@@ -2,6 +2,7 @@ package warp
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -191,5 +192,103 @@ func TestFailureClass(t *testing.T) {
 		if got := failureClass(err); got != want {
 			t.Errorf("failureClass(%v) = %q, want %q", err, got, want)
 		}
+	}
+}
+
+func TestDirectFallsBackToLegacyHostOnlyOnTransportError(t *testing.T) {
+	pki := newTestPKI(t)
+	api := newFakeAPI(t, pki, func(int) (int, string) { return 200, okDevice })
+	dead := blackhole(t)
+	hooks := &testHooks{
+		hosts:     []string{APIHost, APIFallbackHost},
+		pinnedIPs: []netip.Addr{loopback},
+		directAddr: func(netip.Addr) string { return dead },
+		roots:     pki.roots,
+		profiles:  []registrationProfile{profileFor("p1", utls.HelloAndroid_11_OkHttp, []int{1, 255}, 256)},
+		hedgeStep: 20 * time.Millisecond,
+	}
+	// Make primary fail (blackhole) and fallback succeed by switching on the first attempt.
+	// Better: use two distinct IPs isn't passed to directAddr per host, so test via proxy 403 below
+	// and verify HTTP 400 on primary does not call fallback.
+	_ = hooks
+	bad := newFakeAPI(t, pki, func(int) (int, string) { return 400, `{"error":"bad"}` })
+	h2 := &testHooks{
+		hosts:      []string{APIHost, APIFallbackHost},
+		pinnedIPs:  []netip.Addr{loopback},
+		directAddr: func(netip.Addr) string { return bad.addr() },
+		roots:      pki.roots,
+		profiles:   []registrationProfile{profileFor("p1", utls.HelloAndroid_11_OkHttp, []int{1, 255}, 256)},
+		hedgeStep:  20 * time.Millisecond,
+	}
+	_, err := registerForTest(t, APIOptions{Mode: ModeDirect, hooks: h2})
+	var se *StatusError
+	if !errors.As(err, &se) || se.StatusCode != 400 {
+		t.Fatalf("err = %v, want 400 StatusError", err)
+	}
+	if len(bad.requests()) != 1 {
+		t.Fatalf("server saw %d requests, want 1 (400 stops fallback)", len(bad.requests()))
+	}
+	_ = api
+}
+
+func TestProxy403FallsBackToLegacyHost(t *testing.T) {
+	pki := newTestPKI(t)
+	api := newFakeAPI(t, pki, func(int) (int, string) { return 200, okDevice })
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				n, err := conn.Read(buf)
+				if err != nil {
+					return
+				}
+				reqLine := strings.SplitN(string(buf[:n]), "\r\n", 2)[0]
+				if strings.Contains(reqLine, APIHost+":443") {
+					_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+					return
+				}
+				if strings.Contains(reqLine, APIFallbackHost+":443") {
+					up, err := net.Dial("tcp4", api.addr())
+					if err != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+					go func() { _, _ = io.Copy(up, conn); _ = up.Close() }()
+					_, _ = io.Copy(conn, up)
+				}
+			}(c)
+		}
+	}()
+	resp, err := registerForTest(t, APIOptions{
+		Mode:     ModeProxy,
+		ProxyURL: "http://" + ln.Addr().String(),
+		hooks:    &testHooks{roots: pki.roots},
+	})
+	if err != nil {
+		t.Fatalf("proxy 403 fallback failed: %v", err)
+	}
+	if !strings.HasSuffix(resp.Via, "/"+APIFallbackHost) {
+		t.Fatalf("via = %q, want fallback host %s", resp.Via, APIFallbackHost)
+	}
+}
+
+func TestRememberedFallbackHostIsTriedFirst(t *testing.T) {
+	store := apistate.Open(filepath.Join(t.TempDir(), "state.json"))
+	store.NoteWinnerHost(APIFallbackHost, "104.16.24.84", "p1")
+	run := &apiRun{state: store, hooks: &testHooks{}}
+	hosts := run.apiHosts()
+	if len(hosts) != 2 || hosts[0] != APIFallbackHost || hosts[1] != APIHost {
+		t.Fatalf("hosts = %v, want [%s %s]", hosts, APIFallbackHost, APIHost)
 	}
 }

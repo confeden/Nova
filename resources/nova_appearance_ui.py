@@ -655,6 +655,8 @@ class AppearanceWindow:
         self.value_labels[key].configure(text=value_text(unit, value))
         if key == "accent_hue":
             self._schedule_tiles(value)
+            self._change(final=final, accent_hue=value, accent_hue_custom=True)
+            return
         self._change(final=final, **{key: value})
 
     def _set_flag(self, key, value):
@@ -691,7 +693,9 @@ class AppearanceWindow:
 
     def _reset(self):
         defaults = nova_appearance.DEFAULT_PREFERENCES
-        values = {key: defaults[key] for key in ("accent_hue", "brightness", "saturation", "speed", "warp")}
+        values = {key: defaults[key] for key in ("brightness", "saturation", "speed", "warp")}
+        values["accent_hue"] = nova_appearance.default_accent_hue()
+        values["accent_hue_custom"] = False
         self._change(final=True, **values)
         for key, slider in self.sliders.items():
             slider.set(self.preferences[key])

@@ -36,12 +36,17 @@ import (
 )
 
 const (
-	apiHost    = "api.cloudflareclient.com"
-	apiRegPath = "/v0a4471/reg"
-	apiVersion = "a-6.35-4471"
+	// apiHost is the current Cloudflare One / WARP client API domain (2026.6+); it is NOT SNI-blocked
+	// on RU lines where api.cloudflareclient.com times out. apiFallbackHost stays as a fallback.
+	apiHost         = "api.devices.cloudflare.com"
+	apiFallbackHost = "api.cloudflareclient.com"
+	apiRegPath      = "/v0a4471/reg"
+	apiVersion      = "a-6.35-4471"
 	// apiBodyLimit bounds a response body; a device record is a few kilobytes.
 	apiBodyLimit = 512 * 1024
 )
+
+var apiHosts = []string{apiHost, apiFallbackHost}
 
 // API modes of --api-mode.
 const (
@@ -51,12 +56,25 @@ const (
 	APIModePlain  = "plain"
 )
 
-// apiPinnedIPs are the only addresses accepted for the API (register.go:63-75, 721-724). Android
-// also resolved the name through six DNS servers, but kept only these two addresses, so the lookup
-// could add nothing and cost up to 15 s where DNS is filtered; the PC port dials them directly.
-var apiPinnedIPs = []netip.Addr{
-	netip.MustParseAddr("104.16.192.82"),
-	netip.MustParseAddr("104.16.24.84"),
+// Pinned IPv4 addresses for each API host. apiDevicesPinnedIPs are the published endpoints for
+// api.devices.cloudflare.com; apiLegacyPinnedIPs are the pinned addresses for api.cloudflareclient.com.
+var (
+	apiDevicesPinnedIPs = []netip.Addr{
+		netip.MustParseAddr("162.159.137.105"),
+		netip.MustParseAddr("162.159.138.105"),
+	}
+	apiLegacyPinnedIPs = []netip.Addr{
+		netip.MustParseAddr("104.16.192.82"),
+		netip.MustParseAddr("104.16.24.84"),
+	}
+	apiPinnedIPs = apiDevicesPinnedIPs
+)
+
+func pinnedIPsForHost(host string) []netip.Addr {
+	if host == apiFallbackHost {
+		return apiLegacyPinnedIPs
+	}
+	return apiDevicesPinnedIPs
 }
 
 // ErrAPIUnreachable wraps "every route failed without an HTTP response".
@@ -112,30 +130,54 @@ type apiResponse struct {
 // apiRoute is one way to reach the API.
 type apiRoute struct {
 	kind    string // "proxy" | "direct" | "plain"
+	host    string // empty means apiHost
 	ip      netip.Addr
 	profile apiProfile
 	proxy   *url.URL // kind "proxy"
 }
 
-// label names the route without credentials: "104.16.192.82/<profile>", "proxy https://host:port", "plain".
+func routeHost(r apiRoute) string {
+	if r.host != "" {
+		return r.host
+	}
+	return apiHost
+}
+
+// label names the route without credentials:
+//   - direct: "<host>/<ip>/<profile>"
+//   - proxy:  "proxy <scheme://host:port>" (primary) or "proxy <scheme://host:port>/<host>" (fallback)
+//   - plain:  "plain" (primary) or "plain/<host>" (fallback)
 func (r apiRoute) label() string {
+	h := routeHost(r)
 	switch r.kind {
 	case "direct":
-		return r.ip.String() + "/" + r.profile.label
+		return h + "/" + r.ip.String() + "/" + r.profile.label
+	case "proxy":
+		if h == apiHost {
+			return "proxy " + proxyURLLabel(r.proxy)
+		}
+		return "proxy " + proxyURLLabel(r.proxy) + "/" + h
+	default:
+		if h == apiHost {
+			return r.kind
+		}
+		return r.kind + "/" + h
+	}
+}
+
+// group is what a non-200 answer from Cloudflare ends: every direct route (both hosts and all
+// profiles) reaches the same API server; each proxy shares one egress address; plain is one group.
+// Proxy CONNECT refusals (e.g. 403 for a host not yet in ALLOW_HOSTS) return an error rather than
+// an *apiResponse, so the next host route for the same proxy still runs.
+func (r apiRoute) group() string {
+	switch r.kind {
+	case "direct":
+		return r.kind
 	case "proxy":
 		return "proxy " + proxyURLLabel(r.proxy)
 	default:
 		return r.kind
 	}
-}
-
-// group is what a non-200 answer ends: every direct profile reaches the same server, while each
-// proxy (and plain) leaves through its own egress.
-func (r apiRoute) group() string {
-	if r.kind == "direct" {
-		return r.kind
-	}
-	return r.label()
 }
 
 // proxyURLLabel is the log-safe form of a proxy URL: scheme://host:port, never the credentials.
@@ -252,12 +294,15 @@ func (c *APIClient) relayState() (outdated bool, current string) {
 }
 
 func (c *APIClient) routes(ctx context.Context) []apiRoute {
-	// Profile-major: the same fingerprint on both addresses before the next fingerprint, so a few
-	// attempts already cover both addresses (a filter often hits one address, not the other).
+	// Profile-major per host: api.devices.cloudflare.com across both of its pinned IPs first, then
+	// api.cloudflareclient.com across both legacy pinned IPs as fallback.
 	var direct []apiRoute
-	for _, p := range apiProfiles() {
-		for _, ip := range apiPinnedIPs {
-			direct = append(direct, apiRoute{kind: "direct", ip: ip, profile: p})
+	for _, host := range apiHosts {
+		ips := pinnedIPsForHost(host)
+		for _, p := range apiProfiles() {
+			for _, ip := range ips {
+				direct = append(direct, apiRoute{kind: "direct", host: host, ip: ip, profile: p})
+			}
 		}
 	}
 	var notes []routeFailure
@@ -280,19 +325,31 @@ func (c *APIClient) routes(ctx context.Context) []apiRoute {
 		}
 		return true
 	}
+	appendProxy := func(out []apiRoute, u *url.URL) []apiRoute {
+		for _, host := range apiHosts {
+			out = append(out, apiRoute{kind: "proxy", proxy: u, host: host})
+		}
+		return out
+	}
+	appendPlain := func(out []apiRoute) []apiRoute {
+		for _, host := range apiHosts {
+			out = append(out, apiRoute{kind: "plain", host: host})
+		}
+		return out
+	}
 	var out []apiRoute
 	switch c.mode {
 	case APIModeProxy:
 		// An explicit proxy run is not probed (its failure is its answer); only a quarantine skips.
 		for _, u := range c.proxies {
 			if usable(u, false) {
-				out = append(out, apiRoute{kind: "proxy", proxy: u})
+				out = appendProxy(out, u)
 			}
 		}
 	case APIModeDirect:
 		out = direct
 	case APIModePlain:
-		out = []apiRoute{{kind: "plain"}}
+		out = appendPlain(nil)
 	default:
 		// auto = proxies (given and reachable) -> direct uTLS profiles -> plain (and-masque.md §8.2).
 		for _, u := range c.proxies {
@@ -303,34 +360,47 @@ func (c *APIClient) routes(ctx context.Context) []apiRoute {
 				continue
 			}
 			if usable(u, true) {
-				out = append(out, apiRoute{kind: "proxy", proxy: u})
+				out = appendProxy(out, u)
 			}
 		}
 		out = append(out, direct...)
-		out = append(out, apiRoute{kind: "plain"})
+		out = appendPlain(out)
 	}
 	c.mu.Lock()
 	winner := c.winner
 	c.skipNotes = append(c.skipNotes, notes...)
 	c.mu.Unlock()
-	winLabel, remembered := "", "none"
+	winLabel, winSuffix, remembered := "", "", "none"
 	if winner != nil {
 		winLabel = winner.label()
-	} else if ip, profile, ok := c.state.Winner(); ok {
-		winLabel, remembered = ip+"/"+profile, ip+"/"+profile
+	} else if host, ip, profile, ok := c.state.WinnerHost(); ok {
+		if host != "" {
+			winLabel = host + "/" + ip + "/" + profile
+			remembered = winLabel
+		} else {
+			// Legacy state entry without host field.
+			winSuffix = "/" + ip + "/" + profile
+			remembered = ip + "/" + profile
+		}
 	}
-	if winLabel != "" {
+	if winLabel != "" || winSuffix != "" {
 		for i, r := range out {
-			if r.label() == winLabel {
+			lbl := r.label()
+			if (winLabel != "" && lbl == winLabel) || (winSuffix != "" && r.kind == "direct" && strings.HasSuffix(lbl, winSuffix)) {
 				out = append([]apiRoute{r}, slices.Delete(out, i, i+1)...)
 				break
 			}
 		}
 	}
+	seenProxy := make(map[string]bool)
 	live := make([]string, 0, len(c.proxies))
 	for _, r := range out {
 		if r.kind == "proxy" {
-			live = append(live, proxyURLLabel(r.proxy))
+			lbl := proxyURLLabel(r.proxy)
+			if !seenProxy[lbl] {
+				seenProxy[lbl] = true
+				live = append(live, lbl)
+			}
 		}
 	}
 	c.log.Info("API plan", "mode", c.mode, "routes", len(out), "live_proxies", strings.Join(live, ","),
@@ -594,7 +664,7 @@ func (c *APIClient) raceDirect(ctx context.Context, routes []apiRoute, req apiRe
 					return
 				}
 				booked = true
-				c.state.NoteWinner(route.ip.String(), route.profile.label) // any HTTP answer: the path passes the filter
+				c.state.NoteWinnerHost(routeHost(route), route.ip.String(), route.profile.label) // any HTTP answer: the path passes the filter
 				c.log.Info("API response", "label", req.label, "status", resp.Status, "route", c.routeLog(route),
 					"ms", time.Since(started).Milliseconds())
 				mu.Lock()
@@ -675,14 +745,17 @@ func (c *APIClient) doRoute(ctx context.Context, route apiRoute, req apiRequest)
 	case "direct":
 		return c.doDirect(ctx, route, req, nil)
 	case "proxy":
-		return c.doHTTPClient(ctx, req, route.proxy, route.label())
+		return c.doHTTPClient(ctx, req, routeHost(route), route.proxy, route.label())
 	case "plain":
-		return c.doHTTPClient(ctx, req, nil, "plain")
+		return c.doHTTPClient(ctx, req, routeHost(route), nil, route.label())
 	}
 	return nil, fmt.Errorf("unknown route %q", route.kind)
 }
 
-func newAPIHTTPRequest(ctx context.Context, req apiRequest) (*http.Request, error) {
+func newAPIHTTPRequest(ctx context.Context, host string, req apiRequest) (*http.Request, error) {
+	if host == "" {
+		host = apiHost
+	}
 	method := strings.ToUpper(strings.TrimSpace(req.method))
 	if method == "" {
 		method = http.MethodPost
@@ -691,7 +764,7 @@ func newAPIHTTPRequest(ctx context.Context, req apiRequest) (*http.Request, erro
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	hr, err := http.NewRequestWithContext(ctx, method, "https://"+apiHost+path, bytes.NewReader(req.body))
+	hr, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, bytes.NewReader(req.body))
 	if err != nil {
 		return nil, err
 	}
@@ -711,9 +784,10 @@ func newAPIHTTPRequest(ctx context.Context, req apiRequest) (*http.Request, erro
 }
 
 // doDirect is register.go:435-521: TCP to a pinned IP, fragmented uTLS ClientHello, raw HTTP/1.1.
-// The certificate is verified against api.cloudflareclient.com with the system roots.
+// The certificate is verified against host with the system roots.
 func (c *APIClient) doDirect(parent context.Context, route apiRoute, req apiRequest, gate apiGate) (out *apiResponse, err error) {
 	p := route.profile
+	host := routeHost(route)
 	ctx, cancel := context.WithTimeout(parent, p.handshakeTimeout+6*time.Second)
 	defer cancel()
 
@@ -739,7 +813,7 @@ func (c *APIClient) doDirect(parent context.Context, route apiRoute, req apiRequ
 			fragmentBytes: p.fragmentBytes, delay: p.fragmentDelay}
 	}
 	tlsConn := utls.UClient(conn, &utls.Config{
-		ServerName: apiHost,
+		ServerName: host,
 		NextProtos: []string{"http/1.1"},
 		MinVersion: utls.VersionTLS12,
 		MaxVersion: utls.VersionTLS13,
@@ -758,11 +832,11 @@ func (c *APIClient) doDirect(parent context.Context, route apiRoute, req apiRequ
 		}
 		defer func() { done(out, err) }()
 	}
-	hr, err := newAPIHTTPRequest(ctx, req)
+	hr, err := newAPIHTTPRequest(ctx, host, req)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
-	hr.Host = apiHost
+	hr.Host = host
 	if err := tlsConn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
 		return nil, fmt.Errorf("set request deadline: %w", err)
 	}
@@ -801,7 +875,7 @@ func (e *proxyRefusedError) Error() string {
 	return msg
 }
 
-func (c *APIClient) doHTTPClient(parent context.Context, req apiRequest, proxy *url.URL, via string) (*apiResponse, error) {
+func (c *APIClient) doHTTPClient(parent context.Context, req apiRequest, host string, proxy *url.URL, via string) (*apiResponse, error) {
 	transport := &http.Transport{
 		ForceAttemptHTTP2:     false,
 		DisableKeepAlives:     true,
@@ -841,7 +915,7 @@ func (c *APIClient) doHTTPClient(parent context.Context, req apiRequest, proxy *
 	defer transport.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	hr, err := newAPIHTTPRequest(ctx, req)
+	hr, err := newAPIHTTPRequest(ctx, host, req)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}

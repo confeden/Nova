@@ -42,6 +42,7 @@ GAA_FLAG_SKIP_MULTICAST = 0x0004
 GAA_FLAG_SKIP_DNS_SERVER = 0x0008
 GAA_FLAG_INCLUDE_GATEWAYS = 0x0080
 ERROR_BUFFER_OVERFLOW = 111
+ERROR_INSUFFICIENT_BUFFER = 122
 
 
 class _SOCKADDR(ctypes.Structure):
@@ -146,17 +147,22 @@ def list_adapters():
     """Адаптеры Up с IPv4, в порядке, который отдаёт система."""
     if os.name != "nt":
         return []
-    size = ctypes.c_ulong(0)
+    size = ctypes.c_ulong(16384)
     flags = (GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST
              | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS)
-    rc = ctypes.windll.iphlpapi.GetAdaptersAddresses(AF_UNSPEC, flags, None, None, ctypes.byref(size))
-    if rc != ERROR_BUFFER_OVERFLOW and rc != 0:
-        return []
-    buf = ctypes.create_string_buffer(size.value)
-    rc = ctypes.windll.iphlpapi.GetAdaptersAddresses(
-        AF_UNSPEC, flags, None,
-        ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)), ctypes.byref(size))
-    if rc != 0:
+    buf = None
+    rc = ERROR_BUFFER_OVERFLOW
+    for _ in range(4):
+        buf = ctypes.create_string_buffer(max(size.value, 16384))
+        rc = ctypes.windll.iphlpapi.GetAdaptersAddresses(
+            AF_UNSPEC, flags, None,
+            ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES)), ctypes.byref(size))
+        if rc == 0:
+            break
+        if rc != ERROR_BUFFER_OVERFLOW:
+            return []
+        size = ctypes.c_ulong(max(size.value, 16384) + 2048)
+    if rc != 0 or buf is None:
         return []
 
     out = []
@@ -202,9 +208,22 @@ def default_route_gateways():
                     ("dwForwardMetric4", ctypes.c_ulong), ("dwForwardMetric5", ctypes.c_ulong)]
     try:
         size = ctypes.c_ulong(0)
-        ctypes.windll.iphlpapi.GetIpForwardTable(None, ctypes.byref(size), 0)
-        buf = ctypes.create_string_buffer(size.value)
-        if ctypes.windll.iphlpapi.GetIpForwardTable(buf, ctypes.byref(size), 0) != 0:
+        buf = None
+        rc = ERROR_INSUFFICIENT_BUFFER
+        for _ in range(4):
+            if size.value <= 0:
+                rc = ctypes.windll.iphlpapi.GetIpForwardTable(None, ctypes.byref(size), 0)
+                if rc != ERROR_INSUFFICIENT_BUFFER and rc != 0:
+                    return []
+                size = ctypes.c_ulong(max(size.value, 1024))
+            buf = ctypes.create_string_buffer(size.value)
+            rc = ctypes.windll.iphlpapi.GetIpForwardTable(buf, ctypes.byref(size), 0)
+            if rc == 0:
+                break
+            if rc != ERROR_INSUFFICIENT_BUFFER:
+                return []
+            size = ctypes.c_ulong(max(size.value, 1024) + 1024)
+        if rc != 0 or buf is None:
             return []
         count = struct.unpack("I", buf.raw[:4])[0]
         step = ctypes.sizeof(_ROW)

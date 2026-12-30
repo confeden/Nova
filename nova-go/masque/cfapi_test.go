@@ -84,8 +84,10 @@ func TestAPIRouteOrder(t *testing.T) {
 	_ = l.Close()
 	c, _ := NewAPIClient("auto", "http://"+deadAddr, log)
 	routes := c.routes(t.Context())
-	if len(routes) != 2*len(apiProfiles())+1 || routes[0].kind != "direct" || routes[len(routes)-1].kind != "plain" {
-		t.Fatalf("auto without a reachable proxy: %d routes, first %s", len(routes), routes[0].kind)
+	wantDirect := (len(apiDevicesPinnedIPs) + len(apiLegacyPinnedIPs)) * len(apiProfiles())
+	wantPlain := len(apiHosts)
+	if len(routes) != wantDirect+wantPlain || routes[0].kind != "direct" || routeHost(routes[0]) != apiHost || routes[len(routes)-1].kind != "plain" {
+		t.Fatalf("auto without a reachable proxy: %d routes, first %s (%s)", len(routes), routes[0].kind, routeHost(routes[0]))
 	}
 	live, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -102,18 +104,20 @@ func TestAPIRouteOrder(t *testing.T) {
 		}
 	}()
 	c2, _ := NewAPIClient("auto", "http://"+live.Addr().String(), log)
-	if r := c2.routes(t.Context()); r[0].kind != "proxy" || r[1].ip.String() != "104.16.192.82" {
-		t.Fatalf("auto with a reachable proxy starts with %s then %s", r[0].kind, r[1].label())
+	r := c2.routes(t.Context())
+	if r[0].kind != "proxy" || routeHost(r[0]) != apiHost || r[1].kind != "proxy" || routeHost(r[1]) != apiFallbackHost ||
+		r[2].kind != "direct" || routeHost(r[2]) != apiHost || r[2].ip.String() != "162.159.137.105" {
+		t.Fatalf("auto with a reachable proxy starts with %s, %s, %s", r[0].label(), r[1].label(), r[2].label())
 	}
 	// The last winner is tried first.
-	win := c2.routes(t.Context())[5]
+	win := r[5]
 	c2.winner = &win
-	if r := c2.routes(t.Context()); r[0].label() != win.label() || len(r) != 2*len(apiProfiles())+2 {
-		t.Fatalf("winner not first: %s (%d routes)", r[0].label(), len(r))
+	if r2 := c2.routes(t.Context()); r2[0].label() != win.label() || len(r2) != len(apiHosts)+wantDirect+wantPlain {
+		t.Fatalf("winner not first: %s (%d routes)", r2[0].label(), len(r2))
 	}
 	direct, _ := NewAPIClient("direct", "", log)
-	for _, r := range direct.routes(t.Context()) {
-		if r.kind != "direct" {
+	for _, dr := range direct.routes(t.Context()) {
+		if dr.kind != "direct" {
 			t.Fatal("direct mode offers a non-direct route")
 		}
 	}

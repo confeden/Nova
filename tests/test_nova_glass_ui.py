@@ -165,10 +165,14 @@ class WindowTests(TkCase):
         before = bool(self.window.preferences.get("limit_30fps", False))
         self.window.switches["limit_30fps"].toggle()
         self.assertEqual(self.seen[-1]["limit_30fps"], not before)
+        self.window.sliders["accent_hue"]._commit(12, True)
+        self.assertEqual(self.seen[-1]["accent_hue"], 12)
+        self.assertTrue(self.seen[-1]["accent_hue_custom"])
         self.window.sliders["warp"]._commit(90, True)
         self.window._reset()
         self.assertEqual(self.seen[-1]["warp"], nova_appearance.DEFAULT_PREFERENCES["warp"])
-        self.assertEqual(self.seen[-1]["accent_hue"], nova_appearance.DEFAULT_PREFERENCES["accent_hue"])
+        self.assertEqual(self.seen[-1]["accent_hue"], nova_appearance.default_accent_hue())
+        self.assertFalse(self.seen[-1]["accent_hue_custom"])
         self.assertEqual(self.seen[-1]["limit_30fps"], not before, "reset touches the look, not the switches")
 
 

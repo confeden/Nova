@@ -2915,14 +2915,26 @@ try:
                 self._stop_awg_proxy_process(reset_backend=False)
 
                 if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
-                    try:
-                        self.run_warp_cli("disconnect", timeout=4)
-                    except:
-                        pass
-                    try:
-                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                    except:
-                        pass
+                    _svc_running = getattr(self, "active_backend", "") == "warp-cli"
+                    if not _svc_running:
+                        try:
+                            _svc_name = getattr(self, "SERVICE_NAME", "")
+                            _qres = self._run_sc("query", _svc_name, timeout=4) if _svc_name else None
+                            _svc_running = bool(
+                                isinstance(_qres, tuple) and len(_qres) >= 2
+                                and _qres[0] == 0 and "RUNNING" in str(_qres[1] or "").upper()
+                            )
+                        except:
+                            _svc_running = False
+                    if _svc_running:
+                        try:
+                            self.run_warp_cli("disconnect", timeout=4)
+                        except:
+                            pass
+                        try:
+                            self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                        except:
+                            pass
                     self._warp_service_stopped_once = True
                 if self.is_port_open(self.port):
                     self._wait_local_port_closed(self.port, timeout=0.5)
@@ -3598,7 +3610,7 @@ try:
                         return "connected"
                     if str(profile.get("group") or "") == nova_profiles.GROUP_CLOUDFLARE:
                         self.warp_status_hint = ""
-                time.sleep(0.4)
+                time.sleep(0.05)
 
             if _interrupted():
                 return _interrupted_outcome()
@@ -4478,14 +4490,26 @@ try:
 
                 self._stop_awg_proxy_process(reset_backend=False)
                 if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
-                    try:
-                        self.run_warp_cli("disconnect", timeout=4)
-                    except:
-                        pass
-                    try:
-                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                    except:
-                        pass
+                    _svc_running = getattr(self, "active_backend", "") == "warp-cli"
+                    if not _svc_running:
+                        try:
+                            _svc_name = getattr(self, "SERVICE_NAME", "")
+                            _qres = self._run_sc("query", _svc_name, timeout=4) if _svc_name else None
+                            _svc_running = bool(
+                                isinstance(_qres, tuple) and len(_qres) >= 2
+                                and _qres[0] == 0 and "RUNNING" in str(_qres[1] or "").upper()
+                            )
+                        except:
+                            _svc_running = False
+                    if _svc_running:
+                        try:
+                            self.run_warp_cli("disconnect", timeout=4)
+                        except:
+                            pass
+                        try:
+                            self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                        except:
+                            pass
                     self._warp_service_stopped_once = True
                 if self.is_port_open(self.port):
                     self._wait_local_port_closed(self.port, timeout=0.5)
@@ -4544,14 +4568,19 @@ try:
                         return False
                     # The port opens the moment the inbound binds, before anything is proven, so the
                     # probe through it is the only readiness that means "traffic passes".
-                    if self.is_port_open(self.port) and nova_profile_probe.probe_port(self.port, budget=8)["ok"]:
-                        self.is_connected = True
-                        self.mark_bootstrap(True)
-                        self._remember_successful_awg_profile(profile_id)
-                        endpoint = str(profile.get("endpoint") or "?")
-                        self.log_func(f"[RU] [Diag] Прокси-профиль сработал: {profile_id} ({endpoint}).")
-                        return True
-                    time.sleep(0.05 if not self.is_port_open(self.port) else 0.15)
+                    port_open = self.is_port_open(self.port)
+                    if port_open:
+                        probe_budget = min(8.0, max(0.5, deadline - time.time()))
+                        if nova_profile_probe.probe_port(self.port, budget=probe_budget)["ok"]:
+                            self.is_connected = True
+                            self.mark_bootstrap(True)
+                            self._remember_successful_awg_profile(profile_id)
+                            endpoint = str(profile.get("endpoint") or "?")
+                            self.log_func(f"[RU] [Diag] Прокси-профиль сработал: {profile_id} ({endpoint}).")
+                            return True
+                        if deadline - time.time() < 1.0:
+                            break
+                    time.sleep(0.05 if not port_open else 0.15)
                 self.log_func(
                     f"[RU] [Profiles] Профиль {profile_id} не поднялся: трафик не пошёл за "
                     f"{int(ready_budget)} с."
@@ -4593,14 +4622,26 @@ try:
 
                 self._stop_awg_proxy_process(reset_backend=False)
                 if getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False):
-                    try:
-                        self.run_warp_cli("disconnect", timeout=4)
-                    except:
-                        pass
-                    try:
-                        self._run_sc("stop", self.SERVICE_NAME, timeout=8)
-                    except:
-                        pass
+                    _svc_running = getattr(self, "active_backend", "") == "warp-cli"
+                    if not _svc_running:
+                        try:
+                            _svc_name = getattr(self, "SERVICE_NAME", "")
+                            _qres = self._run_sc("query", _svc_name, timeout=4) if _svc_name else None
+                            _svc_running = bool(
+                                isinstance(_qres, tuple) and len(_qres) >= 2
+                                and _qres[0] == 0 and "RUNNING" in str(_qres[1] or "").upper()
+                            )
+                        except:
+                            _svc_running = False
+                    if _svc_running:
+                        try:
+                            self.run_warp_cli("disconnect", timeout=4)
+                        except:
+                            pass
+                        try:
+                            self._run_sc("stop", self.SERVICE_NAME, timeout=8)
+                        except:
+                            pass
                     self._warp_service_stopped_once = True
                 if self.is_port_open(self.port):
                     self._wait_local_port_closed(self.port, timeout=0.5)
@@ -4677,10 +4718,22 @@ try:
                         was_warp_svc = getattr(self, "active_backend", "") == "warp-cli" or not getattr(self, "_warp_service_stopped_once", False)
                         self._stop_awg_proxy_process(reset_backend=True, force_orphans=True)
                         if was_warp_svc:
-                            try:
-                                self.run_warp_cli("disconnect", timeout=4)
-                            except:
-                                pass
+                            _svc_running = getattr(self, "active_backend", "") == "warp-cli"
+                            if not _svc_running:
+                                try:
+                                    _svc_name = getattr(self, "SERVICE_NAME", "")
+                                    _qres = self._run_sc("query", _svc_name, timeout=4) if _svc_name else None
+                                    _svc_running = bool(
+                                        isinstance(_qres, tuple) and len(_qres) >= 2
+                                        and _qres[0] == 0 and "RUNNING" in str(_qres[1] or "").upper()
+                                    )
+                                except:
+                                    _svc_running = False
+                            if _svc_running:
+                                try:
+                                    self.run_warp_cli("disconnect", timeout=4)
+                                except:
+                                    pass
                             self._warp_service_stopped_once = True
                         self._awg_recovery_block_until = 0.0
                         self._awg_recovery_fail_streak = 0
@@ -5449,7 +5502,7 @@ try:
 
         def is_service_running(self):
             """Check if CloudflareWARP service is running."""
-            rc, out, _ = self._run_sc("query", self.SERVICE_NAME)
+            rc, out, _ = self._run_sc("query", self.SERVICE_NAME, timeout=4)
             return rc == 0 and "RUNNING" in (out or "").upper()
         
         def _log_warp_service_log_tail(self, lines=12):
@@ -8060,9 +8113,13 @@ try:
         with contextlib.suppress(Exception):
             if is_local_port_open_quick(1371):
                 proxies.append("http://127.0.0.1:1371")
+        _connect_scan = (not background) and int(min_alive) < nova_list_pages.MIN_ALIVE
         probe = nova_list_pages.probe_runner(
             engine, proxy_of,
-            interface_provider=lambda: nova_list_pages.detect_physical_interface() or interface)
+            interface_provider=lambda: nova_list_pages.detect_physical_interface() or interface,
+            workers=24 if _connect_scan else 16,
+            stop_after_alive=int(min_alive) if _connect_scan else None,
+            alive_grace_sec=0.8)
 
         def aborted():
             return (is_closing or bool(should_abort and should_abort())
@@ -8316,10 +8373,14 @@ try:
             with self._lock:
                 probed_for = self._profile_id
                 identity = self._profile_identity
+                backend = self._backend
             ok = False
             try:
                 if is_local_port_open_quick(self.SOCKS_PORT, timeout=0.5):
-                    ok = bool(probe_socks5_payload(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC))
+                    if backend == nova_profiles.BACKEND_VLESS:
+                        ok = bool(nova_profile_probe.probe_port(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC)["ok"])
+                    else:
+                        ok = bool(probe_socks5_payload(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC))
             except Exception:
                 ok = False
             if ok and identity and identity == self._primary_identity():
@@ -8790,10 +8851,12 @@ try:
                     self.log_func(f"[VPN] Дополнительный VPN: помощник профиля {profile_id} "
                                   f"завершился с кодом {proc.returncode}.")
                     return False
-                if is_local_port_open_quick(self.SOCKS_PORT, timeout=0.3):
+                port_open = is_local_port_open_quick(self.SOCKS_PORT, timeout=0.3)
+                if port_open:
                     # The port opens when the listener binds, before anything is proven; the payload
                     # probe through it is what says traffic passes (O5).
-                    if nova_profile_probe.probe_port(self.SOCKS_PORT, budget=self.PROBE_BUDGET_SEC)["ok"]:
+                    probe_budget = min(self.PROBE_BUDGET_SEC, max(0.5, deadline - time.time()))
+                    if nova_profile_probe.probe_port(self.SOCKS_PORT, budget=probe_budget)["ok"]:
                         if not is_local_port_open_quick(self.HTTP_PORT, timeout=0.3):
                             # Both listeners or neither: the slot is consumed through the HTTP
                             # CONNECT port by tcp_proxy.py, the Telegram relay and the app transport
@@ -8803,7 +8866,9 @@ try:
                                           f"но порт {self.HTTP_PORT} не открылся — берём другой узел.")
                             return False
                         return True
-                time.sleep(0.4)
+                    if deadline - time.time() < 1.0:
+                        break
+                time.sleep(0.05 if not port_open else 0.15)
             return False
 
         def _stop_process(self):
@@ -9886,7 +9951,7 @@ try:
                     self._secondary_key = key
                     self._secondary_country = ""
                     self._secondary_measured_at = 0.0
-                    self._secondary_probe_due = now + 2.0
+                    self._secondary_probe_due = now + 0.5
                     self._secondary_probe_failures = 0
                 if key is None or self._secondary_probe_running or now < self._secondary_probe_due:
                     return
@@ -9988,7 +10053,7 @@ try:
                     self._primary_country = country
                     self._country_key = key if country else None
                     self._primary_measured_at = 0.0
-                    self._probe_due = now + 2.0
+                    self._probe_due = now + 0.5
                     self._probe_failures = 0
             if primary_up and key and now >= self._probe_due:
                 self._start_probe(key, wm)
@@ -10837,7 +10902,7 @@ try:
                         unlisted_vpn_hosts = [h for h in _uv if h not in _listed_now][:MAX_UNLISTED_PAC_HOSTS]
                     unlisted_decider_js = (
                         '    if (url.substring(0, 6) === "https:" && !isIpV4 && !isIpV6 && host.indexOf(".") > 0 && '
-                        '!/\\.(ru|su|local|lan|internal)$/.test(host)) return "PROXY 127.0.0.1:1376; DIRECT";\n')
+                        '!/\\.(local|lan|internal|home|home\\.arpa|localdomain)$/.test(host)) return "PROXY 127.0.0.1:1376; DIRECT";\n')
                 unlisted_direct_js = "{" + ",".join(f'"{d}":1' for d in sorted(unlisted_direct_hosts)) + "}"
                 unlisted_vpn_js = "{" + ",".join(f'"{d}":1' for d in sorted(unlisted_vpn_hosts)) + "}"
 
@@ -12295,7 +12360,7 @@ function FindProxyForURLEx(url, host) {{
             # Without this, start() may find the port still open and adopt it
             # as an external proxy, making it unmanageable by the watchdog.
             _port = int(getattr(self, "port", 1371) or 1371)
-            for _ in range(10):
+            for _ in range(100):
                 if is_closing:
                     return
                 try:
@@ -12306,7 +12371,7 @@ function FindProxyForURLEx(url, host) {{
                             break
                 except:
                     break
-                time.sleep(0.5)
+                time.sleep(0.05)
             # Now start fresh
             self.start()
 
@@ -12483,10 +12548,10 @@ function FindProxyForURLEx(url, host) {{
 
                 # If unknown process still keeps the port, we cannot bind here.
                 # (We already killed orphan opera-proxy* above).
-                for _ in range(8):
+                for _ in range(40):
                     if not self._is_port_open_local():
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.05)
 
                 # If unknown process still keeps the port, we cannot bind here.
                 if self._is_port_open_local():
@@ -12529,7 +12594,7 @@ function FindProxyForURLEx(url, host) {{
                             if IS_DEBUG_MODE:
                                 self.log_func(f"[EU] [Diag] API bootstrap proxy стал доступен через {time.time() - _api_wait_start:.1f}s ожидания.")
                             break
-                        time.sleep(1.0)
+                        time.sleep(0.2)
                 self._forced_warp_proxy = ""
 
                 attempts = []
@@ -12615,7 +12680,7 @@ function FindProxyForURLEx(url, host) {{
                         if port_alive and proxy_alive:
                             ready = True
                             break
-                        time.sleep(0.4)
+                        time.sleep(0.05 if not port_alive else 0.2)
 
                     if ready:
                         selected_endpoint = None

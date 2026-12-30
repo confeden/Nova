@@ -26,7 +26,8 @@ def render(tmp_path):
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'generate_pac')
     domains = {'main.txt': {'main.test', 'main.youtube.test', 'nova-app.eu'}, 'second.txt': {'second.test', 'ai.second.test'},
                'u_main.txt': {'user.main.test'}, 'u_second.txt': {'user.second.test'},
-               'ai.txt': {'ai.second.test'}, 'youtube.txt': {'main.youtube.test'}}
+               'ai.txt': {'ai.second.test'}, 'youtube.txt': {'main.youtube.test'},
+               'exclude.txt': {'exclude.test'}}
     runtime = types.SimpleNamespace(primary_foreign=lambda: False, primary_measured_foreign=lambda: False,
                                     secondary_foreign=lambda: False)
     mode = {'mode': 'hybrid', 'full_target': 'warp'}
@@ -151,13 +152,14 @@ DECIDER = 'PROXY 127.0.0.1:1376; DIRECT'
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
 def test_unlisted_https_goes_through_the_decision_proxy_only_while_a_vpn_can_carry_main(render):
-    """D75: an https host on no list takes the 1376 decision proxy; http, .ru, plain names stay DIRECT."""
-    expected = {'https://new.example/': DECIDER, 'https://a.b.example/x': DECIDER, 'http://new.example/': 'DIRECT',
-                'https://shop.ru/': 'DIRECT', 'https://box.local/': 'DIRECT', 'https://plain/': 'DIRECT',
-                'https://main.test/': MAIN}
+    """D75: unlisted https (incl. .ru/.su not in exclude) takes the 1376 decision proxy; http, local, plain stay DIRECT."""
+    expected = {'https://new.example/': DECIDER, 'https://a.b.example/x': DECIDER, 'https://shop.ru/': DECIDER,
+                'https://old.su/': DECIDER, 'http://new.example/': 'DIRECT', 'https://box.local/': 'DIRECT',
+                'https://box.lan/': 'DIRECT', 'https://box.internal/': 'DIRECT', 'https://plain/': 'DIRECT',
+                'https://main.test/': MAIN, 'https://exclude.test/': 'DIRECT'}
     _run_urls(render(True, False, True, False), expected)
     # no VPN able to carry main: nothing to hedge to, the proxy would only add a hop
-    _run_urls(render(False, False), {'https://new.example/': 'DIRECT'})
+    _run_urls(render(False, False), {'https://new.example/': 'DIRECT', 'https://shop.ru/': 'DIRECT'})
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')

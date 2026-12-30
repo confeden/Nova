@@ -44,17 +44,66 @@ def hue_theme_id(index):
     return 'hue%d' % (int(index) % HUE_COUNT)
 
 
+def _rgb_to_hue(red, green, blue):
+    """Hue index (0..HUE_COUNT-1) for 0..255 RGB, or None for greys/blacks/whites."""
+    hue, light, saturation = colorsys.rgb_to_hls(red / 255.0, green / 255.0, blue / 255.0)
+    if saturation < 0.12 or light < 0.04 or light > 0.96:
+        return None
+    return round(hue * HUE_COUNT) % HUE_COUNT
+
+
 def hue_of_color(color):
     """Nearest hue index of a '#RRGGBB' colour; greys fall to the default teal."""
     try:
         text = color.strip().lstrip('#')
-        red, green, blue = (int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        red, green, blue = (int(text[i:i + 2], 16) for i in (0, 2, 4))
     except (AttributeError, ValueError, IndexError):
         return DEFAULT_HUE
-    hue, light, saturation = colorsys.rgb_to_hls(red, green, blue)
-    if saturation < 0.12 or light < 0.04 or light > 0.96:
-        return DEFAULT_HUE
-    return round(hue * HUE_COUNT) % HUE_COUNT
+    hue = _rgb_to_hue(red, green, blue)
+    return DEFAULT_HUE if hue is None else hue
+
+
+_WINDOWS_ACCENT_SOURCES = (
+    (r'Software\Microsoft\Windows\DWM', 'AccentColor', 'abgr'),
+    (r'Software\Microsoft\Windows\CurrentVersion\Explorer\Accent', 'AccentColorMenu', 'abgr'),
+    (r'Software\Microsoft\Windows\DWM', 'ColorizationColor', 'argb'),
+)
+
+
+def _read_windows_registry_dword(subkey, value_name):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+        value, _typ = winreg.QueryValueEx(key, value_name)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def windows_accent_hue(reader=None):
+    """Return the Windows accent hue index (0..HUE_COUNT-1), or None if unavailable/achromatic."""
+    if reader is None and os.name != 'nt':
+        return None
+    read_value = reader or _read_windows_registry_dword
+    for subkey, value_name, layout in _WINDOWS_ACCENT_SOURCES:
+        try:
+            raw = read_value(subkey, value_name)
+        except OSError:
+            continue
+        if not isinstance(raw, int) or isinstance(raw, bool):
+            continue
+        val = raw & 0xFFFFFFFF
+        if layout == 'abgr':
+            red, green, blue = val & 0xFF, (val >> 8) & 0xFF, (val >> 16) & 0xFF
+        else:
+            red, green, blue = (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF
+        hue = _rgb_to_hue(red, green, blue)
+        if hue is not None:
+            return hue
+    return None
+
+
+def default_accent_hue(reader=None):
+    """Windows accent hue when available, else Nova's built-in default hue."""
+    win_hue = windows_accent_hue(reader=reader)
+    return DEFAULT_PREFERENCES['accent_hue'] if win_hue is None else win_hue
 
 
 def hue_from_theme_id(theme_id):
@@ -126,7 +175,7 @@ _CPU_TEXTURES = {'rain': 'splatter', 'ether': 'water', 'constellation': 'starfie
 # texture on every start included (the switch in the window turns it off). The texture itself stays undecided.
 # DEFAULT_HUE (31) is only the hue the preview atlas was baked at.
 DEFAULT_PREFERENCES = {
-    'accent_hue': 27, 'theme': hue_theme_id(27), 'texture': 'marble',
+    'accent_hue': 27, 'accent_hue_custom': False, 'theme': hue_theme_id(27), 'texture': 'marble',
     'brightness': 80, 'texture_intensity': 0.2667, 'saturation': 100, 'speed': 25, 'warp': 15,
     'variant': 0, 'temperature': 0, 'immersion': True, 'random_texture_on_start': True,
     'sync_monitor': True, 'limit_30fps': True, 'custom_image': '',
@@ -167,16 +216,33 @@ def _flag(values, key, default):
 
 def _preferences(values):
     if not isinstance(values, dict):
-        return dict(DEFAULT_PREFERENCES)
+        hue = default_accent_hue()
+        return dict(DEFAULT_PREFERENCES, accent_hue=hue, accent_hue_custom=False, theme=hue_theme_id(hue))
     texture = values.get('texture')
     texture = _RENAMED_TEXTURES.get(texture, texture) if isinstance(texture, str) else texture
     # accent_hue wins; a file from before D51 only has `theme`, which becomes its nearest hue.
     custom = values.get('custom_image', '')
-    hue = values.get('accent_hue')
-    if isinstance(hue, bool) or not isinstance(hue, (int, float)):
-        legacy = hue_from_theme_id(values.get('theme'))
-        hue = DEFAULT_PREFERENCES['accent_hue'] if legacy is None else legacy
-    hue = int(_number(hue, DEFAULT_PREFERENCES['accent_hue'], 0, HUE_COUNT - 1))
+    raw_hue = values.get('accent_hue')
+    if not isinstance(raw_hue, bool) and isinstance(raw_hue, (int, float)) and math.isfinite(float(raw_hue)):
+        parsed_hue = int(_number(raw_hue, DEFAULT_PREFERENCES['accent_hue'], 0, HUE_COUNT - 1))
+    else:
+        parsed_hue = hue_from_theme_id(values.get('theme'))
+    explicit_flag = values.get('accent_hue_custom')
+    if explicit_flag is True:
+        accent_hue_custom = True
+        hue = default_accent_hue() if parsed_hue is None else parsed_hue
+    elif explicit_flag is False:
+        accent_hue_custom = False
+        hue = default_accent_hue()
+    else:
+        # Legacy preference file without accent_hue_custom: keep any non-default hue chosen by the user,
+        # otherwise follow the Windows accent color (or Nova's default when Windows has none).
+        if parsed_hue is not None and parsed_hue != DEFAULT_PREFERENCES['accent_hue']:
+            accent_hue_custom = True
+            hue = parsed_hue
+        else:
+            accent_hue_custom = False
+            hue = default_accent_hue()
     if 'brightness' in values:
         brightness = _number(values.get('brightness'), DEFAULT_PREFERENCES['brightness'], 0, 100)
     else:
@@ -184,6 +250,7 @@ def _preferences(values):
             values.get('texture_intensity'), DEFAULT_PREFERENCES['texture_intensity'], 0, 0.6))
     return {
         'accent_hue': hue,
+        'accent_hue_custom': accent_hue_custom,
         'theme': hue_theme_id(hue),
         'texture': texture if isinstance(texture, str) and texture in TEXTURES else DEFAULT_PREFERENCES['texture'],
         'brightness': int(round(brightness)),
@@ -212,10 +279,10 @@ def load_preferences(path):
         with open(path, 'r', encoding='utf-8-sig') as stream:
             return _preferences(json.load(stream))
     except FileNotFoundError:
-        return dict(DEFAULT_PREFERENCES)
+        return _preferences(None)
     except (OSError, ValueError) as exc:
         logging.getLogger(__name__).warning('Cannot read appearance preferences: %s', exc)
-        return dict(DEFAULT_PREFERENCES)
+        return _preferences(None)
 
 
 def startup_preferences(path, choose=None):

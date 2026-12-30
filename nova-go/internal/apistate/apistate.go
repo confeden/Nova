@@ -36,6 +36,7 @@ type fileData struct {
 }
 
 type winner struct {
+	Host    string `json:"host,omitempty"`
 	IP      string `json:"ip"`
 	Profile string `json:"profile"`
 	At      int64  `json:"at"`
@@ -68,33 +69,45 @@ func Open(path string) *Store {
 
 // Winner returns the remembered direct pair, if it is still fresh.
 func (s *Store) Winner() (ip, profile string, ok bool) {
+	_, ip, profile, ok = s.WinnerHost()
+	return ip, profile, ok
+}
+
+// WinnerHost returns the remembered direct (host, ip, profile), if it is still fresh.
+// host is "" for legacy entries written before host fallback was added.
+func (s *Store) WinnerHost() (host, ip, profile string, ok bool) {
 	if s == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.load()
 	if d.Winner == nil || d.Winner.IP == "" || d.Winner.Profile == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if s.now().Sub(time.Unix(d.Winner.At, 0)) > WinnerTTL {
-		return "", "", false
+		return "", "", "", false
 	}
-	return d.Winner.IP, d.Winner.Profile, true
+	return d.Winner.Host, d.Winner.IP, d.Winner.Profile, true
 }
 
-// NoteWinner records the direct pair that just got an HTTP 200.
+// NoteWinner records the direct pair that just got an HTTP answer.
 func (s *Store) NoteWinner(ip, profile string) {
+	s.NoteWinnerHost("", ip, profile)
+}
+
+// NoteWinnerHost records the direct (host, ip, profile) that just got an HTTP answer.
+func (s *Store) NoteWinnerHost(host, ip, profile string) {
 	if s == nil || ip == "" || profile == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.load()
-	if d.Winner != nil && d.Winner.IP == ip && d.Winner.Profile == profile && s.now().Unix()-d.Winner.At < 3600 {
+	if d.Winner != nil && d.Winner.Host == host && d.Winner.IP == ip && d.Winner.Profile == profile && s.now().Unix()-d.Winner.At < 3600 {
 		return // already known and fresh: do not rewrite the file on every success
 	}
-	d.Winner = &winner{IP: ip, Profile: profile, At: s.now().Unix()}
+	d.Winner = &winner{Host: host, IP: ip, Profile: profile, At: s.now().Unix()}
 	s.save(d)
 }
 
